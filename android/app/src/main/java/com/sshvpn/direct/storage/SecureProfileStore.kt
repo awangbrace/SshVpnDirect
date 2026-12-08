@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.sshvpn.direct.model.AuthType
+import com.sshvpn.direct.model.PerAppMode
 import com.sshvpn.direct.model.SshProfile
 
 class SecureProfileStore(context: Context) {
@@ -27,6 +28,16 @@ class SecureProfileStore(context: Context) {
         val authType = runCatching { AuthType.valueOf(authName ?: AuthType.PRIVATE_KEY.name) }
             .getOrDefault(AuthType.PRIVATE_KEY)
 
+        val modeName = prefs.getString(KEY_PER_APP_MODE, PerAppMode.ALL.name)
+        val perAppMode = runCatching { PerAppMode.valueOf(modeName ?: PerAppMode.ALL.name) }
+            .getOrDefault(PerAppMode.ALL)
+
+        val pkgRaw = prefs.getString(KEY_SELECTED_PKGS, "") ?: ""
+        val selectedPkgs = pkgRaw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
         return SshProfile(
             host = prefs.getString(KEY_HOST, "") ?: "",
             port = prefs.getInt(KEY_PORT, 22),
@@ -38,7 +49,9 @@ class SecureProfileStore(context: Context) {
             expectedHostKeySha256 = prefs.getString(KEY_HOST_FINGERPRINT, "") ?: "",
             bypassChina = prefs.getBoolean(KEY_BYPASS_CHINA, true),
             bypassLan = prefs.getBoolean(KEY_BYPASS_LAN, true),
-            poolSize = prefs.getInt(KEY_POOL_SIZE, 3).coerceIn(1, 4)
+            poolSize = prefs.getInt(KEY_POOL_SIZE, 3).coerceIn(1, 4),
+            perAppMode = perAppMode,
+            selectedPackages = selectedPkgs
         )
     }
 
@@ -55,6 +68,8 @@ class SecureProfileStore(context: Context) {
             .putBoolean(KEY_BYPASS_CHINA, profile.bypassChina)
             .putBoolean(KEY_BYPASS_LAN, profile.bypassLan)
             .putInt(KEY_POOL_SIZE, profile.poolSize.coerceIn(1, 4))
+            .putString(KEY_PER_APP_MODE, profile.perAppMode.name)
+            .putString(KEY_SELECTED_PKGS, profile.selectedPackages.sorted().joinToString("\n"))
             .apply()
     }
 
@@ -74,5 +89,7 @@ class SecureProfileStore(context: Context) {
         const val KEY_BYPASS_CHINA = "bypass_china"
         const val KEY_BYPASS_LAN = "bypass_lan"
         const val KEY_POOL_SIZE = "pool_size"
+        const val KEY_PER_APP_MODE = "per_app_mode"
+        const val KEY_SELECTED_PKGS = "selected_pkgs"
     }
 }

@@ -18,6 +18,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.sshvpn.direct.R
 import com.sshvpn.direct.databinding.ActivityMainBinding
 import com.sshvpn.direct.model.AuthType
+import com.sshvpn.direct.model.PerAppMode
 import com.sshvpn.direct.model.SshProfile
 import com.sshvpn.direct.storage.SecureProfileStore
 import com.sshvpn.direct.vpn.SshVpnService
@@ -33,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private var lastTxBytes = 0L
     private var lastRxBytes = 0L
     private var lastStatsTimeMs = 0L
+    private var selectedPackages: Set<String> = emptySet()
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -49,6 +51,16 @@ class MainActivity : AppCompatActivity() {
     ) {
         // Proceed with VPN start regardless; notification is advisory on Android 13+
         prepareAndStartVpn()
+    }
+
+    private val appPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val list = result.data?.getStringArrayListExtra(AppPickerActivity.EXTRA_SELECTED_PACKAGES)
+            selectedPackages = list?.toSet() ?: emptySet()
+            updateSelectAppsButton()
+        }
     }
 
     private val importKeyLauncher = registerForActivityResult(
@@ -85,6 +97,20 @@ class MainActivity : AppCompatActivity() {
             val useKey = checkedId == R.id.btnAuthKey
             binding.layoutPrivateKey.visibility = if (useKey) View.VISIBLE else View.GONE
             binding.layoutPassword.visibility = if (useKey) View.GONE else View.VISIBLE
+        }
+
+        binding.togglePerAppMode.addOnButtonCheckedListener { _, _, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            updateSelectAppsButton()
+        }
+
+        binding.btnSelectApps.setOnClickListener {
+            val mode = currentPerAppMode()
+            val title = if (mode == PerAppMode.BYPASS) "选择要绕过(直连)的应用" else "选择仅代理的应用"
+            val i = Intent(this, AppPickerActivity::class.java)
+                .putExtra(AppPickerActivity.EXTRA_TITLE, title)
+                .putStringArrayListExtra(AppPickerActivity.EXTRA_SELECTED_PACKAGES, ArrayList(selectedPackages))
+            appPickerLauncher.launch(i)
         }
 
         binding.btnImportKey.setOnClickListener {
@@ -192,6 +218,15 @@ class MainActivity : AppCompatActivity() {
         binding.etPoolSize.setText(profile.poolSize.toString())
         binding.switchBypassChina.isChecked = profile.bypassChina
         binding.switchBypassLan.isChecked = profile.bypassLan
+        selectedPackages = profile.selectedPackages
+        binding.togglePerAppMode.check(
+            when (profile.perAppMode) {
+                PerAppMode.ALL -> R.id.btnPerAppAll
+                PerAppMode.BYPASS -> R.id.btnPerAppBypass
+                PerAppMode.ALLOW_ONLY -> R.id.btnPerAppAllow
+            }
+        )
+        updateSelectAppsButton()
 
         val useKey = profile.authType == AuthType.PRIVATE_KEY
         binding.toggleAuthType.check(if (useKey) R.id.btnAuthKey else R.id.btnAuthPassword)
@@ -217,8 +252,23 @@ class MainActivity : AppCompatActivity() {
             expectedHostKeySha256 = binding.etHostKeyFingerprint.text?.toString().orEmpty().trim(),
             bypassChina = binding.switchBypassChina.isChecked,
             poolSize = (binding.etPoolSize.text?.toString()?.trim()?.toIntOrNull() ?: 3).coerceIn(1, 4),
-            bypassLan = binding.switchBypassLan.isChecked
+            bypassLan = binding.switchBypassLan.isChecked,
+            perAppMode = currentPerAppMode(),
+            selectedPackages = selectedPackages
         )
+    }
+
+    private fun currentPerAppMode(): PerAppMode = when (binding.togglePerAppMode.checkedButtonId) {
+        R.id.btnPerAppBypass -> PerAppMode.BYPASS
+        R.id.btnPerAppAllow -> PerAppMode.ALLOW_ONLY
+        else -> PerAppMode.ALL
+    }
+
+    private fun updateSelectAppsButton() {
+        val mode = currentPerAppMode()
+        binding.btnSelectApps.visibility = if (mode == PerAppMode.ALL) View.GONE else View.VISIBLE
+        val actionLabel = if (mode == PerAppMode.BYPASS) "选择要绕过(直连)的应用" else "选择要代理的应用"
+        binding.btnSelectApps.text = "$actionLabel (已选 ${selectedPackages.size} 个)"
     }
 
     private fun formatBytes(bytes: Long): String {

@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.sshvpn.direct.R
+import com.sshvpn.direct.model.PerAppMode
 import com.sshvpn.direct.proxy.EmbeddedSocks5Server
 import com.sshvpn.direct.routing.ChinaIpRouter
 import com.sshvpn.direct.ssh.SshSessionManager
@@ -145,7 +146,34 @@ class SshVpnService : VpnService() {
                     .setMtu(TUN_MTU)
                     .addAddress(TUN_IPV4, 30)
                     .addDnsServer(MAPDNS_IPV4)
-                    .addDisallowedApplication(packageName)
+
+                when (profile.perAppMode) {
+                    PerAppMode.ALL -> {
+                        builder.addDisallowedApplication(packageName)
+                    }
+                    PerAppMode.BYPASS -> {
+                        builder.addDisallowedApplication(packageName)
+                        var bypassed = 0
+                        for (pkg in profile.selectedPackages) {
+                            if (pkg != packageName && runCatching { builder.addDisallowedApplication(pkg) }.isSuccess) {
+                                bypassed++
+                            }
+                        }
+                        VpnStateBus.appendLog("分应用模式: 黑名单绕过 ($bypassed 个应用直连不进 VPN)")
+                    }
+                    PerAppMode.ALLOW_ONLY -> {
+                        var allowed = 0
+                        for (pkg in profile.selectedPackages) {
+                            if (pkg != packageName && runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
+                                allowed++
+                            }
+                        }
+                        if (allowed == 0) {
+                            throw IllegalArgumentException("白名单中没有可用的已安装应用，请重新选择")
+                        }
+                        VpnStateBus.appendLog("分应用模式: 白名单 (仅 $allowed 个选中应用走 VPN)")
+                    }
+                }
 
                 if (profile.bypassLan) {
                     addPublicOnlyRoutes(builder)

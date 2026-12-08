@@ -5,6 +5,7 @@
 ## 核心特性
 
 - **SSH 多连接池 + 断线自动重连（v1.4.0）**：支持 1–4 条并行 SSH 隧道轮询分担并发，优先协商 `AES-128-GCM` / `ChaCha20-Poly1305`；每条隧道独立心跳检测，掉线或切网后按指数退避后台自动重连。
+- **Android 分应用代理（v1.5.0）**：支持「全部应用 / 绕过选中（黑名单）/ 仅代理选中（白名单）」三种模式，内置应用搜索与系统应用过滤，零额外转发开销。
 - **绕过中国大陆 IP（国内直连，仅代理海外）**：内置 `17mon/china_ip_list` 合并网段（4,744 区间，微秒级二分查找）+ 常见海外域名强制代理表 + 600ms 国内 DNS 快速探测。
 - **单进程闭环与防 MITM**：VPN 模式内置随机端口 + 32 字节一次性 RFC 1929 认证 SOCKS5 桥接；首次连接自动锁定服务器 `SHA256` 主机指纹（TOFU）；凭据分别通过 Android Keystore / Windows DPAPI / Unix `0600` 保护。
 - **桌面端双运行模式 + 真实 DNS-over-TCP**：
@@ -19,9 +20,9 @@
 - `server/optimize-ssh-server.sh`：Linux SSH 服务端一键优化脚本（自动识别宿主机/Docker 容器，开启 BBR + `fq` + 16 MB 缓冲区 + `sshd` 并发调优）
 - `.github/workflows/build.yml`：全平台自动编译流水线
 
-## 下载成品（Releases v1.4.0）
+## 下载成品（Releases v1.5.0）
 
-- **Android**：`SshVpnDirect-v1.4.0-release.apk`（Android 10+，已 R8 压缩签名，4.7 MB）
+- **Android**：`SshVpnDirect-v1.5.0-release.apk`（Android 10+，已 R8 压缩签名，4.7 MB）
 - **Windows 11 x64**：`SshVpnDirect-win11-x64-v1.4.0.zip`
 - **Linux systemd 服务**：`SshVpnDirect-linux-amd64-v1.4.0.tar.gz` / `SshVpnDirect-linux-arm64-v1.4.0.tar.gz`
 - **macOS**：`SshVpnDirect-macos-arm64-v1.4.0.zip`（Apple Silicon） / `SshVpnDirect-macos-amd64-v1.4.0.zip`（Intel）
