@@ -1,0 +1,16 @@
+[Unit]
+Description=SshVpnDirect - SSH Direct VPN / Proxy Tunnel Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sshvpndirect --config /etc/sshvpndirect/config.json --auto-connect --no-browser --ui-addr 127.0.0.1:19080
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

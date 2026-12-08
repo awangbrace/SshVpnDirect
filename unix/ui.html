@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SSH Direct VPN</title>
+<style>
+  :root {
+    --primary: #1B5E20;
+    --primary-hover: #144A18;
+    --danger: #C62828;
+    --bg: #F4F6F9;
+    --card: #FFFFFF;
+    --text: #1E293B;
+    --muted: #64748B;
+    --border: #CBD5E1;
+  }
+  * { box-sizing: border-box; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header { background: var(--primary); color: #fff; padding: 16px 24px; display: flex; align-items: center; justify-content: space-between; }
+  header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  header span { font-size: 12px; opacity: 0.85; }
+  .wrap { max-width: 760px; margin: 20px auto; padding: 0 16px 40px; }
+  .banner { background: #FFF3CD; color: #7C2D12; border: 1px solid #FDE68A; border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; font-size: 13px; display: none; }
+  .card { background: var(--card); border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); padding: 18px 20px; margin-bottom: 16px; }
+  .status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .status-text { font-size: 18px; font-weight: 700; color: #546E7A; }
+  .status-connected { color: #2E7D32; }
+  .status-connecting { color: #EF6C00; }
+  .status-error { color: #C62828; }
+  .btn { border: none; border-radius: 8px; padding: 10px 20px; font-size: 14px; font-weight: 600; cursor: pointer; transition: 0.15s; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-danger { background: var(--danger); color: #fff; }
+  .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+  .btn-outline:hover { background: #F1F5F9; }
+  .grid { display: grid; grid-template-columns: 3fr 1fr; gap: 12px; }
+  .field { margin-bottom: 12px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+  input[type="text"], input[type="number"], input[type="password"], textarea {
+    width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; outline: none;
+  }
+  input:focus, textarea:focus { border-color: var(--primary); }
+  textarea { font-family: Consolas, monospace; min-height: 84px; resize: vertical; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+  .tab { flex: 1; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: #fff; cursor: pointer; font-weight: 600; font-size: 13px; }
+  .tab.active { background: #E8F5E9; border-color: var(--primary); color: var(--primary); }
+  .switch-row { display: flex; align-items: center; gap: 10px; margin: 10px 0; font-size: 13px; }
+  .switch-row input { width: 16px; height: 16px; accent-color: var(--primary); }
+  .logs { background: #0F172A; color: #E2E8F0; border-radius: 8px; padding: 12px; font-family: Consolas, monospace; font-size: 12px; line-height: 1.5; max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SSH Direct VPN · 全平台</h1>
+  <span>v1.4.0 · TUN / 代理 + 绕过中国大陆 IP</span>
+</header>
+<div class="wrap">
+  <div id="adminBanner" class="banner">
+    当前非 <strong>root / sudo</strong> 权限运行，无法创建 TUN 虚拟网卡与修改系统路由。VPN 模式请使用 <code>sudo</code>（Linux 推荐 systemd 服务，macOS 双击 <code>Start-macOS.command</code>）；普通权限可直接使用「仅 SOCKS5/HTTP 代理模式」。
+  </div>
+
+  <div class="card">
+    <div class="status-row">
+      <div>
+        <div id="statusText" class="status-text">未连接</div>
+        <div id="statsLine" style="font-size:13px;font-family:Consolas,monospace;color:#1E293B;margin-top:6px;">↑ 0 B (0 B/s) &nbsp;&nbsp; ↓ 0 B (0 B/s) &nbsp;|&nbsp; 活跃: 0 (SSH 0 / 直连 0)</div>
+        <div id="subInfo" style="font-size:12px;color:#64748B;margin-top:4px;">单进程加密隧道 · 海外域名防误判直连 · 真实 DNS-over-TCP (默认 8.8.8.8:53)</div>
+      </div>
+      <button id="btnToggle" class="btn btn-primary" onclick="toggleVpn()">一键连接 VPN</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div class="field">
+        <label>SSH 服务器地址 (IP / 域名)</label>
+        <input id="host" type="text" placeholder="example.com 或 1.2.3.4" />
+      </div>
+      <div class="field">
+        <label>端口</label>
+        <input id="port" type="number" value="22" />
+      </div>
+    </div>
+    <div class="field">
+      <label>SSH 用户名</label>
+      <input id="username" type="text" placeholder="root" />
+    </div>
+    <div class="tabs">
+      <button id="tabKey" class="tab active" onclick="setAuth('private_key')">私钥认证 (推荐)</button>
+      <button id="tabPass" class="tab" onclick="setAuth('password')">密码认证</button>
+    </div>
+    <div id="keyBox">
+      <div class="field">
+        <label>私钥内容 (Ed25519 / RSA / OpenSSH 格式) <input type="file" id="keyFile" style="display:none" onchange="loadKeyFile(this)" /><button class="btn btn-outline" style="padding:3px 8px;font-size:11px;margin-left:8px" onclick="document.getElementById('keyFile').click()">从文件导入</button></label>
+        <textarea id="privateKeyPem" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+      </div>
+      <div class="field">
+        <label>私钥口令 Passphrase (无口令留空)</label>
+        <input id="keyPassphrase" type="password" />
+      </div>
+    </div>
+    <div id="passBox" style="display:none">
+      <div class="field">
+        <label>SSH 密码</label>
+        <input id="password" type="password" />
+      </div>
+    </div>
+    <div class="field">
+      <label>服务器主机指纹 SHA256:... (留空首次自动 TOFU 锁定防 MITM)</label>
+      <input id="expectedHostHash" type="text" style="font-family:Consolas,monospace" placeholder="SHA256:..." />
+    </div>
+    <div class="field" style="margin-top:8px;">
+      <label>运行模式</label>
+      <div class="tabs" style="margin-bottom:8px;">
+        <button id="tabModeVpn" class="tab active" onclick="setRunMode(false)">全局 VPN 模式 (TUN)</button>
+        <button id="tabModeSocks" class="tab" onclick="setRunMode(true)">仅代理模式 (SOCKS5 + HTTP，免 root)</button>
+      </div>
+    </div>
+    <div id="socksPortBox" class="field" style="display:none">
+      <label>本地 SOCKS5 端口 (HTTP 代理自动监听 端口+1，例如 10808 / 10809)</label>
+      <input id="socksListenPort" type="number" value="10808" />
+      <label class="switch-row" style="margin-top:8px;"><input id="setSystemProxy" type="checkbox" checked /> 自动设为系统代理（macOS 自动配置系统 HTTP/HTTPS/SOCKS 代理）</label>
+    </div>
+    <div class="grid">
+      <div class="field">
+        <label>DNS 服务器 (经 SSH TCP 解析真实 IP)</label>
+        <input id="dnsServer" type="text" value="8.8.8.8" placeholder="8.8.8.8" />
+      </div>
+      <div class="field">
+        <label>DNS 端口 (TCP)</label>
+        <input id="dnsPort" type="number" value="53" />
+      </div>
+    </div>
+    <div class="field">
+      <label>SSH 并行隧道连接池 (1-4，默认 3；支持断线自动重连)</label>
+      <input id="poolSize" type="number" min="1" max="4" value="3" />
+    </div>
+    <label class="switch-row"><input id="bypassChina" type="checkbox" checked /> 绕过中国大陆 IP（国内直连，仅代理海外）</label>
+    <label class="switch-row"><input id="bypassLan" type="checkbox" checked /> 绕过局域网地址 (10/8, 172.16/12, 192.168/16)</label>
+    <div style="display:flex;gap:10px;margin-top:12px;">
+      <button class="btn btn-outline" onclick="saveProfile()">保存配置 (0600 权限)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label style="margin-bottom:8px;">运行日志</label>
+    <div id="logs" class="logs">等待连接…</div>
+  </div>
+</div>
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+let authType = 'private_key';
+let socksOnly = false;
+let isAdminCached = true;
+let currentStatus = 'disconnected';
+let lastTx = 0, lastRx = 0, lastStatsAt = Date.now();
+
+function fmtBytes(b) {
+  if (!b || b < 1024) return (b || 0) + ' B';
+  const kb = b / 1024;
+  if (kb < 1024) return kb.toFixed(1) + ' KB';
+  const mb = kb / 1024;
+  if (mb < 1024) return mb.toFixed(2) + ' MB';
+  return (mb / 1024).toFixed(2) + ' GB';
+}
+
+function api(path, body) {
+  const opts = { headers: { 'X-Auth-Token': token, 'Content-Type': 'application/json' } };
+  if (body !== undefined) { opts.method = 'POST'; opts.body = JSON.stringify(body); }
+  return fetch(path, opts).then(r => r.json());
+}
+
+function setAuth(t) {
+  authType = t;
+  document.getElementById('tabKey').classList.toggle('active', t === 'private_key');
+  document.getElementById('tabPass').classList.toggle('active', t === 'password');
+  document.getElementById('keyBox').style.display = t === 'private_key' ? '' : 'none';
+  document.getElementById('passBox').style.display = t === 'password' ? '' : 'none';
+}
+
+function setRunMode(onlySocks) {
+  socksOnly = !!onlySocks;
+  document.getElementById('tabModeVpn').classList.toggle('active', !socksOnly);
+  document.getElementById('tabModeSocks').classList.toggle('active', socksOnly);
+  document.getElementById('socksPortBox').style.display = socksOnly ? '' : 'none';
+  document.getElementById('adminBanner').style.display = (!isAdminCached && !socksOnly) ? 'block' : 'none';
+  if (currentStatus !== 'connected' && currentStatus !== 'connecting') {
+    document.getElementById('btnToggle').textContent = socksOnly ? '启动 SOCKS5 代理' : '一键连接 VPN';
+  }
+}
+
+function loadKeyFile(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { document.getElementById('privateKeyPem').value = (r.result || '').trim(); };
+  r.readAsText(f);
+}
+
+function readForm() {
+  return {
+    host: document.getElementById('host').value.trim(),
+    port: parseInt(document.getElementById('port').value, 10) || 22,
+    username: document.getElementById('username').value.trim(),
+    authType: authType,
+    password: document.getElementById('password').value,
+    privateKeyPem: document.getElementById('privateKeyPem').value.trim(),
+    keyPassphrase: document.getElementById('keyPassphrase').value,
+    expectedHostHash: document.getElementById('expectedHostHash').value.trim(),
+    bypassChina: document.getElementById('bypassChina').checked,
+    bypassLan: document.getElementById('bypassLan').checked,
+    socksOnly: socksOnly,
+    socksListenPort: parseInt(document.getElementById('socksListenPort').value, 10) || 10808,
+    setSystemProxy: document.getElementById('setSystemProxy').checked,
+    dnsServer: document.getElementById('dnsServer').value.trim() || '8.8.8.8',
+    dnsPort: parseInt(document.getElementById('dnsPort').value, 10) || 53,
+    poolSize: Math.min(4, Math.max(1, parseInt(document.getElementById('poolSize').value, 10) || 3))
+  };
+}
+
+function fillForm(p) {
+  document.getElementById('host').value = p.host || '';
+  document.getElementById('port').value = p.port || 22;
+  document.getElementById('username').value = p.username || '';
+  document.getElementById('password').value = p.password || '';
+  document.getElementById('privateKeyPem').value = p.privateKeyPem || '';
+  document.getElementById('keyPassphrase').value = p.keyPassphrase || '';
+  document.getElementById('expectedHostHash').value = p.expectedHostHash || '';
+  document.getElementById('bypassChina').checked = !!p.bypassChina;
+  document.getElementById('bypassLan').checked = !!p.bypassLan;
+  document.getElementById('socksListenPort').value = p.socksListenPort || 10808;
+  document.getElementById('setSystemProxy').checked = p.setSystemProxy !== false;
+  document.getElementById('dnsServer').value = p.dnsServer || '8.8.8.8';
+  document.getElementById('dnsPort').value = p.dnsPort || 53;
+  document.getElementById('poolSize').value = p.poolSize || 3;
+  setAuth(p.authType || 'private_key');
+  setRunMode(!!p.socksOnly);
+}
+
+async function saveProfile() {
+  const res = await api('/api/profile', readForm());
+  alert(res.ok ? '已使用 Windows 保存配置 (0600 权限)' : ('保存失败: ' + res.error));
+}
+
+async function toggleVpn() {
+  if (currentStatus === 'connected' || currentStatus === 'connecting') {
+    await api('/api/disconnect', {});
+  } else {
+    const p = readForm();
+    const res = await api('/api/connect', p);
+    if (!res.ok) alert(res.error || '启动失败');
+  }
+  pollState();
+}
+
+async function pollState() {
+  try {
+    const s = await api('/api/state');
+    currentStatus = s.status;
+    isAdminCached = !!s.isAdmin;
+    document.getElementById('adminBanner').style.display = (!isAdminCached && !socksOnly) ? 'block' : 'none';
+    const el = document.getElementById('statusText');
+    el.textContent = s.detail;
+    el.className = 'status-text status-' + s.status;
+    const btn = document.getElementById('btnToggle');
+    const active = s.status === 'connected' || s.status === 'connecting';
+    btn.textContent = active ? '断开连接' : (socksOnly ? '启动 SOCKS5 代理' : '一键连接 VPN');
+    btn.className = 'btn ' + (active ? 'btn-danger' : 'btn-primary');
+    const now = Date.now();
+    const dt = Math.max(0.2, (now - lastStatsAt) / 1000);
+    const tx = s.txBytes || 0, rx = s.rxBytes || 0;
+    const txRate = tx >= lastTx ? Math.round((tx - lastTx) / dt) : 0;
+    const rxRate = rx >= lastRx ? Math.round((rx - lastRx) / dt) : 0;
+    lastTx = tx; lastRx = rx; lastStatsAt = now;
+    document.getElementById('statsLine').textContent =
+      `↑ ${fmtBytes(tx)} (${fmtBytes(txRate)}/s)   ↓ ${fmtBytes(rx)} (${fmtBytes(rxRate)}/s)  |  隧道: ${s.poolAlive || 0}/${s.poolTotal || 0}  活跃: ${s.activeConns || 0} (SSH ${s.proxyConns || 0} / 直连 ${s.directConns || 0})`;
+    if (s.learnedFingerprint && !document.getElementById('expectedHostHash').value) {
+      document.getElementById('expectedHostHash').value = s.learnedFingerprint;
+    }
+    if (s.logs && s.logs.length) {
+      const logEl = document.getElementById('logs');
+      logEl.textContent = s.logs.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  } catch (e) {}
+}
+
+api('/api/profile').then(fillForm);
+pollState();
+setInterval(pollState, 1200);
+</script>
+</body>
+</html>
