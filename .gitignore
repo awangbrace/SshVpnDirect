@@ -1,0 +1,20 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/local.properties
+*.jks
+*.keystore
+
+# Windows / Go
+windows/*.exe
+windows/*.dll
+windows/*.dpapi
+windows/*.zip
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

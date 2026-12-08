@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#1B5E20</color>
+    <color name="brand_primary_dark">#0D3B12</color>
+    <color name="brand_accent">#00897B</color>
+    <color name="status_connected">#2E7D32</color>
+    <color name="status_connecting">#EF6C00</color>
+    <color name="status_disconnected">#546E7A</color>
+    <color name="status_error">#C62828</color>
+    <color name="surface_bg">#F5F7FA</color>
+</resources>
