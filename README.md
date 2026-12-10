@@ -18,7 +18,7 @@
 - `android/`：Android Kotlin + Material 3 工程（基于 `mwiede/jsch` 与 `heiher/hev-socks5-tunnel`）
 - `windows/`：Windows 11 x64 Go 工程（Wintun + DPAPI + Web UI）
 - `unix/`：Linux（systemd 服务）与 macOS（Apple Silicon / Intel）统一 Go 工程，含 `unix/linux-systemd/` 安装脚本与单元文件
-- `server/optimize-ssh-server.sh`：Linux SSH 服务端一键优化脚本（自动识别宿主机/Docker 容器，开启 BBR + `fq` + 16 MB 缓冲区 + `sshd` 并发调优）
+- `server/optimize-ssh-server.sh`：Linux SSH 服务端一键优化脚本（自动识别宿主机/Docker 容器，开启 BBR + `fq` + 64 MB 缓冲区 + `sshd` 并发调优）
 - `.github/workflows/build.yml`：全平台自动编译流水线
 
 ## 下载成品（Releases v1.5.0）
