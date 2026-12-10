@@ -177,7 +177,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 			a.setStatus("connected", fmt.Sprintf("VPN 已连接 (%s · %d/%d 隧道): %s:%d", modeLabel, alive, total, sshHost, p.Port))
 		}
 	}
-	defPool, err := NewSSHPool(targetAddr, defCfg, phys.IfIndex, poolSize, a.logf, onPoolState)
+	defPool, err := NewSSHPool(targetAddr, defCfg, phys.IfIndex, poolSize, "主 SSH", a.logf, onPoolState)
 	if err != nil {
 		return fmt.Errorf("SSH 连接失败: %w", err)
 	}
@@ -200,7 +200,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 		}
 		workTargetAddr := net.JoinHostPort(strings.TrimSpace(p.Work.Host), strconv.Itoa(p.Work.Port))
 		a.logf("正在建立工作网 SSH 隧道 %s@%s (分流网段 %d 条)…", p.Work.Username, workTargetAddr, len(p.WorkRoutes))
-		wp, poolErr := NewSSHPool(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, a.logf, func(alive, total int) {
+		wp, poolErr := NewSSHPool(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, "工作网 SSH", a.logf, func(alive, total int) {
 			a.logf("工作网 SSH 隧道状态: %d/%d 在线", alive, total)
 		})
 		if poolErr != nil {
@@ -221,6 +221,12 @@ func (a *AppState) connectPipeline(p Profile) error {
 	a.mu.Lock()
 	a.sshPool = multi
 	a.mu.Unlock()
+	if nets := multi.WorkNets(); len(nets) > 0 {
+		a.logf("工作网分流已生效: 网段 %s", strings.Join(nets, ", "))
+	}
+	if domains := multi.WorkDomains(); len(domains) > 0 {
+		a.logf("工作网分流已生效: 域名 %s", strings.Join(domains, ", "))
+	}
 
 	// 4. Load China IPv4 router
 	var router *ChinaIPRouter
@@ -519,7 +525,7 @@ func main() {
 	port := ln.Addr().(*net.TCPAddr).Port
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, authToken)
 	fmt.Println("==========================================")
-	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.4.0")
+	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.5.2")
 	fmt.Println("  控制面板:", uiURL)
 	fmt.Println("  按 Ctrl+C 或关闭此窗口将自动断开并恢复路由")
 	fmt.Println("==========================================")

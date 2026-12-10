@@ -98,6 +98,20 @@ func NewMultiSSH(def, work *SSHPool, workRoutes, workDomains []string) (*MultiSS
 	}, nil
 }
 
+// WorkNets returns the normalized work-network CIDRs that are active.
+func (m *MultiSSH) WorkNets() []string {
+	out := make([]string, 0, len(m.workNets))
+	for _, n := range m.workNets {
+		out = append(out, n.String())
+	}
+	return out
+}
+
+// WorkDomains returns the configured work-domain suffixes.
+func (m *MultiSSH) WorkDomains() []string {
+	return append([]string(nil), m.workDomains...)
+}
+
 // IsWorkTarget reports whether host should be dialed through the work endpoint.
 func (m *MultiSSH) IsWorkTarget(host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")

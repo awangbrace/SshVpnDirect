@@ -19,6 +19,7 @@ type SSHPool struct {
 	sshCfg     *ssh.ClientConfig
 	physIfIdx  uint32
 	size       int
+	label      string
 	onLog      func(string, ...any)
 	onState    func(alive, total int)
 
@@ -30,12 +31,15 @@ type SSHPool struct {
 	closed       atomic.Bool
 }
 
-func NewSSHPool(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, size int, onLog func(string, ...any), onState func(alive, total int)) (*SSHPool, error) {
+func NewSSHPool(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, size int, label string, onLog func(string, ...any), onState func(alive, total int)) (*SSHPool, error) {
 	if size < 1 {
 		size = 1
 	}
 	if size > 4 {
 		size = 4
+	}
+	if label == "" {
+		label = "SSH"
 	}
 
 	// Prefer fast hardware-accelerated ciphers (AES-GCM / ChaCha20)
@@ -54,6 +58,7 @@ func NewSSHPool(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, s
 		sshCfg:       &cfgCopy,
 		physIfIdx:    physIfIdx,
 		size:         size,
+		label:        label,
 		onLog:        onLog,
 		onState:      onState,
 		clients:      make([]*ssh.Client, size),
@@ -67,7 +72,7 @@ func NewSSHPool(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, s
 		return nil, err
 	}
 	p.clients[0] = first
-	p.onLog("SSH 主隧道 #1 握手成功 (%s)", string(first.ServerVersion()))
+	p.onLog("%s 隧道 #1 握手成功 (%s)", p.label, string(first.ServerVersion()))
 
 	// Connect remaining pool slots concurrently in background
 	if size > 1 {
@@ -193,14 +198,14 @@ func (p *SSHPool) reconnectSlot(idx int) {
 			}
 			p.clients[idx] = cli
 			p.mu.Unlock()
-			p.onLog("SSH 隧道 #%d 已连接就绪", idx+1)
+			p.onLog("%s 隧道 #%d 已连接就绪", p.label, idx+1)
 			if p.onState != nil {
 				a, t := p.AliveCount()
 				p.onState(a, t)
 			}
 			return
 		}
-		p.onLog("SSH 隧道 #%d 重连失败 (%v)，%v 后重试…", idx+1, err, backoff)
+		p.onLog("%s 隧道 #%d 重连失败 (%v)，%v 后重试…", p.label, idx+1, err, backoff)
 		select {
 		case <-p.stopCh:
 			return
@@ -240,11 +245,11 @@ func (p *SSHPool) keepAliveLoop() {
 				select {
 				case err := <-done:
 					if err != nil {
-						p.onLog("检测到 SSH 隧道 #%d 断开 (%v)，自动重连中…", i+1, err)
+						p.onLog("检测到 %s 隧道 #%d 断开 (%v)，自动重连中…", p.label, i+1, err)
 						p.markDeadAndReconnect(i, cli)
 					}
 				case <-time.After(8 * time.Second):
-					p.onLog("SSH 隧道 #%d 心跳超时，自动重连中…", i+1)
+					p.onLog("%s 隧道 #%d 心跳超时，自动重连中…", p.label, i+1)
 					p.markDeadAndReconnect(i, cli)
 				case <-p.stopCh:
 					return
