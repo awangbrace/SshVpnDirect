@@ -144,6 +144,58 @@
   </div>
 
   <div class="card">
+    <div style="font-size:15px;font-weight:700;">工作网分流（可选）</div>
+    <div style="font-size:12px;color:#64748B;margin:4px 0 12px;">命中下列网段 / 域名的流量改走「工作网 SSH 出口」（例如 18），其余仍走上方主 SSH（例如 VPS）。工作网地址留空 = 保持单出口。</div>
+    <div class="grid">
+      <div class="field">
+        <label>工作网 SSH 地址 (IP / 域名)</label>
+        <input id="workHost" type="text" placeholder="192.168.3.18（留空=不启用）" />
+      </div>
+      <div class="field">
+        <label>端口</label>
+        <input id="workPort" type="number" value="22" />
+      </div>
+    </div>
+    <div class="field">
+      <label>工作网 SSH 用户名</label>
+      <input id="workUsername" type="text" placeholder="awang" />
+    </div>
+    <div class="tabs">
+      <button id="workTabKey" class="tab active" onclick="setWorkAuth('private_key')">私钥认证</button>
+      <button id="workTabPass" class="tab" onclick="setWorkAuth('password')">密码认证</button>
+    </div>
+    <div id="workKeyBox">
+      <div class="field">
+        <label>工作网私钥内容 <input type="file" id="workKeyFile" style="display:none" onchange="loadKeyFileInto(this,'workPrivateKeyPem')" /><button class="btn btn-outline" style="padding:3px 8px;font-size:11px;margin-left:8px" onclick="document.getElementById('workKeyFile').click()">从文件导入</button></label>
+        <textarea id="workPrivateKeyPem" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+      </div>
+      <div class="field">
+        <label>工作网私钥口令 (无口令留空)</label>
+        <input id="workKeyPassphrase" type="password" />
+      </div>
+    </div>
+    <div id="workPassBox" style="display:none">
+      <div class="field">
+        <label>工作网 SSH 密码</label>
+        <input id="workPassword" type="password" />
+      </div>
+    </div>
+    <div class="field">
+      <label>工作网主机指纹 SHA256:... (留空首次自动 TOFU 锁定)</label>
+      <input id="workExpectedHostHash" type="text" style="font-family:Consolas,monospace" placeholder="SHA256:..." />
+    </div>
+    <div class="field">
+      <label>工作网网段 (每行一个 CIDR，例如 172.16.0.0/12；也支持单个 IP)</label>
+      <textarea id="workRoutes" placeholder="172.16.0.0/12"></textarea>
+    </div>
+    <div class="field">
+      <label>工作网域名后缀 (每行一个，例如 corp.example.com)</label>
+      <textarea id="workDomains" placeholder="corp.example.com" style="min-height:64px;"></textarea>
+    </div>
+    <div style="font-size:12px;color:#64748B;">工作网网段优先于「绕过局域网」；TUN 模式会把工作网网段指进隧道，SOCKS 模式会自动调整系统代理例外，避免浏览器绕过代理直连。</div>
+  </div>
+
+  <div class="card">
     <label style="margin-bottom:8px;">运行日志</label>
     <div id="logs" class="logs">等待连接…</div>
   </div>
@@ -151,6 +203,7 @@
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
 let authType = 'private_key';
+let workAuthType = 'private_key';
 let socksOnly = false;
 let isAdminCached = true;
 let currentStatus = 'disconnected';
@@ -179,6 +232,18 @@ function setAuth(t) {
   document.getElementById('passBox').style.display = t === 'password' ? '' : 'none';
 }
 
+function setWorkAuth(t) {
+  workAuthType = t;
+  document.getElementById('workTabKey').classList.toggle('active', t === 'private_key');
+  document.getElementById('workTabPass').classList.toggle('active', t === 'password');
+  document.getElementById('workKeyBox').style.display = t === 'private_key' ? '' : 'none';
+  document.getElementById('workPassBox').style.display = t === 'password' ? '' : 'none';
+}
+
+function splitLines(v) {
+  return (v || '').split('\n').map(s => s.trim()).filter(Boolean);
+}
+
 function setRunMode(onlySocks) {
   socksOnly = !!onlySocks;
   document.getElementById('tabModeVpn').classList.toggle('active', !socksOnly);
@@ -195,6 +260,14 @@ function loadKeyFile(input) {
   if (!f) return;
   const r = new FileReader();
   r.onload = () => { document.getElementById('privateKeyPem').value = (r.result || '').trim(); };
+  r.readAsText(f);
+}
+
+function loadKeyFileInto(input, targetId) {
+  const f = input.files[0];
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => { document.getElementById(targetId).value = (r.result || '').trim(); };
   r.readAsText(f);
 }
 
@@ -215,7 +288,19 @@ function readForm() {
     setSystemProxy: document.getElementById('setSystemProxy').checked,
     dnsServer: document.getElementById('dnsServer').value.trim() || '8.8.8.8',
     dnsPort: parseInt(document.getElementById('dnsPort').value, 10) || 53,
-    poolSize: Math.min(4, Math.max(1, parseInt(document.getElementById('poolSize').value, 10) || 3))
+    poolSize: Math.min(4, Math.max(1, parseInt(document.getElementById('poolSize').value, 10) || 3)),
+    work: {
+      host: document.getElementById('workHost').value.trim(),
+      port: parseInt(document.getElementById('workPort').value, 10) || 22,
+      username: document.getElementById('workUsername').value.trim(),
+      authType: workAuthType,
+      password: document.getElementById('workPassword').value,
+      privateKeyPem: document.getElementById('workPrivateKeyPem').value.trim(),
+      keyPassphrase: document.getElementById('workKeyPassphrase').value,
+      expectedHostHash: document.getElementById('workExpectedHostHash').value.trim()
+    },
+    workRoutes: splitLines(document.getElementById('workRoutes').value),
+    workDomains: splitLines(document.getElementById('workDomains').value)
   };
 }
 
@@ -234,6 +319,17 @@ function fillForm(p) {
   document.getElementById('dnsServer').value = p.dnsServer || '8.8.8.8';
   document.getElementById('dnsPort').value = p.dnsPort || 53;
   document.getElementById('poolSize').value = p.poolSize || 3;
+  const w = p.work || {};
+  document.getElementById('workHost').value = w.host || '';
+  document.getElementById('workPort').value = w.port || 22;
+  document.getElementById('workUsername').value = w.username || '';
+  document.getElementById('workPassword').value = w.password || '';
+  document.getElementById('workPrivateKeyPem').value = w.privateKeyPem || '';
+  document.getElementById('workKeyPassphrase').value = w.keyPassphrase || '';
+  document.getElementById('workExpectedHostHash').value = w.expectedHostHash || '';
+  document.getElementById('workRoutes').value = (p.workRoutes || []).join('\n');
+  document.getElementById('workDomains').value = (p.workDomains || []).join('\n');
+  setWorkAuth(w.authType || 'private_key');
   setAuth(p.authType || 'private_key');
   setRunMode(!!p.socksOnly);
 }

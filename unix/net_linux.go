@@ -88,7 +88,7 @@ func hevBinaryName() string {
 	return "hev-socks5-tunnel"
 }
 
-func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, sshServerIP string, bypassLan bool) ([][]string, error) {
+func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, sshServerIPs []string, workRoutes []string, bypassLan bool) ([][]string, error) {
 	// Wait for hev-socks5-tunnel to create sshvpn0
 	deadline := time.Now().Add(10 * time.Second)
 	found := false
@@ -124,8 +124,10 @@ func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, ss
 			_ = addRoute(dest, "dev", phys.DevName)
 		}
 	}
-	if sshServerIP != "" {
-		pinHost(sshServerIP + "/32")
+	for _, ip := range sshServerIPs {
+		if ip != "" {
+			pinHost(ip + "/32")
+		}
 	}
 	pinHost("223.5.5.5/32")
 	pinHost("119.29.29.29/32")
@@ -141,6 +143,23 @@ func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, ss
 	}
 	if err := addRoute("128.0.0.0/1", "dev", tunName); err != nil {
 		return cleanup, err
+	}
+
+	// Work-network CIDRs must go into the tunnel even when bypassLan pinned
+	// 10/8, 172.16/12 or 192.168/16 to the physical NIC above. A more specific
+	// replace overrides those pins.
+	for _, cidr := range workRoutes {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
+		normalized, err := normalizeCIDRString(cidr)
+		if err != nil {
+			return cleanup, err
+		}
+		if err := addRoute(normalized, "dev", tunName); err != nil {
+			return cleanup, err
+		}
 	}
 
 	// Backup /etc/resolv.conf and point to our real local DNS proxy 198.18.0.1

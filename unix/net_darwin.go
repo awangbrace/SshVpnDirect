@@ -106,7 +106,7 @@ func hevBinaryName() string {
 	return "hev-socks5-tunnel"
 }
 
-func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, sshServerIP string, bypassLan bool) ([][]string, error) {
+func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, sshServerIPs []string, workRoutes []string, bypassLan bool) ([][]string, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	found := false
 	for time.Now().Before(deadline) {
@@ -133,10 +133,12 @@ func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, ss
 		return nil
 	}
 
-	if sshServerIP != "" && phys.Gateway != "" {
-		_ = addRoute("-host", sshServerIP, phys.Gateway)
-	}
 	if phys.Gateway != "" {
+		for _, ip := range sshServerIPs {
+			if ip != "" {
+				_ = addRoute("-host", ip, phys.Gateway)
+			}
+		}
 		_ = addRoute("-host", "223.5.5.5", phys.Gateway)
 		_ = addRoute("-host", "119.29.29.29", phys.Gateway)
 		if bypassLan {
@@ -151,6 +153,21 @@ func configureTunAndRoutes(tunName, tunIP, peerIP string, phys PhysicalRoute, ss
 	}
 	if err := addRoute("-net", "128.0.0.0/1", peerIP); err != nil {
 		return cleanup, err
+	}
+
+	// Work-network CIDRs override the bypassLan pins above.
+	for _, cidr := range workRoutes {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
+		normalized, err := normalizeCIDRString(cidr)
+		if err != nil {
+			return cleanup, err
+		}
+		if err := addRoute("-net", normalized, peerIP); err != nil {
+			return cleanup, err
+		}
 	}
 
 	// Backup and set macOS DNS server to 198.18.0.1

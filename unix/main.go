@@ -3,9 +3,7 @@
 package main
 
 import (
-	"crypto/sha256"
 	_ "embed"
-	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,8 +19,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/crypto/ssh"
 )
 
 //go:embed ui.html
@@ -36,7 +32,7 @@ type AppState struct {
 	learnedFingerprint string
 	logs               []string
 
-	sshPool       *SSHPool
+	sshPool       *MultiSSH
 	socks         *EmbeddedSocks5
 	httpProxy     *EmbeddedHTTPProxy
 	dnsProxy      *LocalDNSProxy
@@ -111,64 +107,43 @@ func (a *AppState) connectPipeline(p Profile) error {
 	}
 
 	sshHost := strings.TrimSpace(p.Host)
-	sshServerIP := ""
-	if ip := net.ParseIP(sshHost); ip != nil && ip.To4() != nil {
-		sshServerIP = ip.To4().String()
-	} else if ips, err := net.LookupIP(sshHost); err == nil {
-		for _, ip := range ips {
-			if ip4 := ip.To4(); ip4 != nil {
-				sshServerIP = ip4.String()
-				break
-			}
+	workEnabled := strings.TrimSpace(p.Work.Host) != ""
+	if workEnabled {
+		if strings.TrimSpace(p.Work.Username) == "" {
+			return fmt.Errorf("已填写工作网 SSH 地址，但用户名为空")
+		}
+		if p.Work.Port <= 0 || p.Work.Port > 65535 {
+			return fmt.Errorf("工作网 SSH 端口必须在 1-65535 之间")
 		}
 	}
 
-	var authMethods []ssh.AuthMethod
-	if p.AuthType == "private_key" {
-		if strings.TrimSpace(p.PrivateKeyPem) == "" {
-			return fmt.Errorf("请导入或粘贴 SSH 私钥")
-		}
-		var signer ssh.Signer
-		if p.KeyPassphrase != "" {
-			signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(p.PrivateKeyPem), []byte(p.KeyPassphrase))
-		} else {
-			signer, err = ssh.ParsePrivateKey([]byte(p.PrivateKeyPem))
-		}
-		if err != nil {
-			return fmt.Errorf("解析私钥失败: %w", err)
-		}
-		authMethods = append(authMethods, ssh.PublicKeys(signer))
-	} else {
-		if p.Password == "" {
-			return fmt.Errorf("请填写 SSH 密码")
-		}
-		authMethods = append(authMethods, ssh.Password(p.Password))
+	sshServerIP := resolveIPv4(sshHost)
+	var workServerIP string
+	if workEnabled {
+		workServerIP = resolveIPv4(p.Work.Host)
 	}
 
-	expectedFP := strings.TrimSpace(p.ExpectedHostHash)
-	hostKeyCb := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		sum := sha256.Sum256(key.Marshal())
-		actualFP := "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
-		if expectedFP == "" {
-			a.logf("首次连接已自动锁定服务器指纹: %s", actualFP)
-			a.mu.Lock()
-			a.learnedFingerprint = actualFP
-			a.mu.Unlock()
-			p.ExpectedHostHash = actualFP
-			_ = saveProfile(p)
-			return nil
-		}
-		if actualFP != expectedFP {
-			return fmt.Errorf("服务器主机指纹不匹配! 期望 %s, 实际 %s", expectedFP, actualFP)
-		}
-		return nil
+	onDefaultFP := func(fp string) {
+		a.logf("主 SSH 首次连接已自动锁定服务器指纹: %s", fp)
+		a.mu.Lock()
+		a.learnedFingerprint = fp
+		a.mu.Unlock()
+		p.ExpectedHostHash = fp
+		_ = saveProfile(p)
 	}
-
-	sshCfg := &ssh.ClientConfig{
-		User:            strings.TrimSpace(p.Username),
-		Auth:            authMethods,
-		HostKeyCallback: hostKeyCb,
-		Timeout:         15 * time.Second,
+	defCfg, err := buildEndpointSSHConfig(EndpointConfig{
+		Host:             p.Host,
+		Port:             p.Port,
+		Username:         p.Username,
+		AuthType:         p.AuthType,
+		Password:         p.Password,
+		PrivateKeyPem:    p.PrivateKeyPem,
+		KeyPassphrase:    p.KeyPassphrase,
+		ExpectedHostHash: p.ExpectedHostHash,
+		PoolSize:         p.PoolSize,
+	}, onDefaultFP)
+	if err != nil {
+		return fmt.Errorf("主 SSH 配置无效: %w", err)
 	}
 
 	poolSize := p.PoolSize
@@ -176,11 +151,12 @@ func (a *AppState) connectPipeline(p Profile) error {
 		poolSize = 3
 	}
 	targetAddr := net.JoinHostPort(sshHost, strconv.Itoa(p.Port))
-	a.logf("正在建立 %d 条并行 SSH 隧道 %s@%s (支持断线自动重连)…", poolSize, p.Username, targetAddr)
-
 	modeLabel := "全局代理"
 	if p.BypassChina {
 		modeLabel = "国内直连"
+	}
+	if workEnabled && len(p.WorkRoutes) > 0 {
+		modeLabel += fmt.Sprintf(" · 工作网 %d 段", len(p.WorkRoutes))
 	}
 	onPoolState := func(alive, total int) {
 		a.mu.Lock()
@@ -198,12 +174,50 @@ func (a *AppState) connectPipeline(p Profile) error {
 		}
 	}
 
-	sshPool, err := NewSSHPool(targetAddr, sshCfg, phys.IfIndex, poolSize, a.logf, onPoolState)
+	a.logf("正在建立主 SSH 隧道 %d 条并行连接 %s@%s (支持断线自动重连)…", poolSize, p.Username, targetAddr)
+	defPool, err := NewSSHPool(targetAddr, defCfg, phys.IfIndex, poolSize, a.logf, onPoolState)
 	if err != nil {
 		return fmt.Errorf("SSH 连接失败: %w", err)
 	}
+
+	var workPool *SSHPool
+	if workEnabled {
+		onWorkFP := func(fp string) {
+			a.logf("工作网 SSH 首次连接已自动锁定服务器指纹: %s", fp)
+			p.Work.ExpectedHostHash = fp
+			_ = saveProfile(p)
+		}
+		workCfg, cfgErr := buildEndpointSSHConfig(p.Work, onWorkFP)
+		if cfgErr != nil {
+			defPool.Close()
+			return fmt.Errorf("工作网 SSH 配置无效: %w", cfgErr)
+		}
+		workPoolSize := p.Work.PoolSize
+		if workPoolSize < 1 || workPoolSize > 4 {
+			workPoolSize = 2
+		}
+		workTargetAddr := net.JoinHostPort(strings.TrimSpace(p.Work.Host), strconv.Itoa(p.Work.Port))
+		a.logf("正在建立工作网 SSH 隧道 %s@%s (分流网段 %d 条)…", p.Work.Username, workTargetAddr, len(p.WorkRoutes))
+		wp, poolErr := NewSSHPool(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, a.logf, func(alive, total int) {
+			a.logf("工作网 SSH 隧道状态: %d/%d 在线", alive, total)
+		})
+		if poolErr != nil {
+			defPool.Close()
+			return fmt.Errorf("工作网 SSH 连接失败: %w", poolErr)
+		}
+		workPool = wp
+	}
+
+	multi, err := NewMultiSSH(defPool, workPool, p.WorkRoutes, p.WorkDomains)
+	if err != nil {
+		defPool.Close()
+		if workPool != nil {
+			workPool.Close()
+		}
+		return fmt.Errorf("工作网分流规则无效: %w", err)
+	}
 	a.mu.Lock()
-	a.sshPool = sshPool
+	a.sshPool = multi
 	a.mu.Unlock()
 
 	var router *ChinaIPRouter
@@ -228,7 +242,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 		requireAuth = false
 	}
 
-	socks, socksPort, err := StartEmbeddedSocks5(sshPool, router, phys.IfIndex, p.BypassChina, p.BypassLan, listenPort, requireAuth)
+	socks, socksPort, err := StartEmbeddedSocks5(multi, router, phys.IfIndex, p.BypassChina, p.BypassLan, listenPort, requireAuth)
 	if err != nil {
 		return fmt.Errorf("启动本地 SOCKS5 服务失败: %w", err)
 	}
@@ -298,7 +312,18 @@ func (a *AppState) connectPipeline(p Profile) error {
 	a.tempYamlPath = tmpFile
 	a.mu.Unlock()
 
-	routes, err := configureTunAndRoutes(tunName, tunIP, peerIP, phys, sshServerIP, p.BypassLan)
+	sshServerIPs := make([]string, 0, 2)
+	if sshServerIP != "" {
+		sshServerIPs = append(sshServerIPs, sshServerIP)
+	}
+	if workServerIP != "" {
+		sshServerIPs = append(sshServerIPs, workServerIP)
+	}
+	var workRoutes []string
+	if workEnabled {
+		workRoutes = p.WorkRoutes
+	}
+	routes, err := configureTunAndRoutes(tunName, tunIP, peerIP, phys, sshServerIPs, workRoutes, p.BypassLan)
 	a.mu.Lock()
 	a.cleanupRoutes = routes
 	a.mu.Unlock()
@@ -314,7 +339,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 	if dnsPort <= 0 || dnsPort > 65535 {
 		dnsPort = 53
 	}
-	dp, err := StartLocalDNSProxy(tunIP, sshPool, router, phys.IfIndex, p.BypassChina, dnsSrv, dnsPort)
+	dp, err := StartLocalDNSProxy(tunIP, multi, router, phys.IfIndex, p.BypassChina, dnsSrv, dnsPort)
 	if err != nil {
 		return err
 	}
@@ -322,7 +347,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 	a.dnsProxy = dp
 	a.mu.Unlock()
 
-	alive, total := sshPool.AliveCount()
+	alive, total := multi.AliveCount()
 	a.setStatus("connected", fmt.Sprintf("VPN 已连接 (%s · %d/%d 隧道): %s:%d", modeLabel, alive, total, sshHost, p.Port))
 	a.logf("内置真实 DNS 代理已启动 (%s:53 -> SSH TCP %s:%d)", tunIP, dnsSrv, dnsPort)
 	return nil

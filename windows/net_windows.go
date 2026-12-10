@@ -21,7 +21,7 @@ const (
 )
 
 var (
-	modIphlpapi     = windows.NewLazySystemDLL("iphlpapi.dll")
+	modIphlpapi      = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetBestRoute = modIphlpapi.NewProc("GetBestRoute")
 )
 
@@ -128,7 +128,7 @@ func findInterfaceIndexByName(ifName string, timeout time.Duration) (int, error)
 	return 0, fmt.Errorf("等待虚拟网卡 %s 创建超时", ifName)
 }
 
-func configureTunAndRoutes(tunName string, tunIP string, dnsIP string, phys PhysicalRoute, sshServerIP string, bypassLan bool) (int, [][]string, error) {
+func configureTunAndRoutes(tunName string, tunIP string, dnsIP string, phys PhysicalRoute, sshServerIPs []string, workRoutes []string, bypassLan bool) (int, [][]string, error) {
 	tunIdx, err := findInterfaceIndexByName(tunName, 10*time.Second)
 	if err != nil {
 		return 0, nil, err
@@ -156,9 +156,11 @@ func configureTunAndRoutes(tunName string, tunIP string, dnsIP string, phys Phys
 		return nil
 	}
 
-	// Pin SSH server + domestic DNS servers to physical NIC
-	if sshServerIP != "" {
-		_ = addRoute(sshServerIP, "255.255.255.255", phys.Gateway, int(phys.IfIndex), 1)
+	// Pin SSH servers + domestic DNS servers to physical NIC
+	for _, ip := range sshServerIPs {
+		if ip != "" {
+			_ = addRoute(ip, "255.255.255.255", phys.Gateway, int(phys.IfIndex), 1)
+		}
 	}
 	_ = addRoute("223.5.5.5", "255.255.255.255", phys.Gateway, int(phys.IfIndex), 1)
 	_ = addRoute("119.29.29.29", "255.255.255.255", phys.Gateway, int(phys.IfIndex), 1)
@@ -175,6 +177,23 @@ func configureTunAndRoutes(tunName string, tunIP string, dnsIP string, phys Phys
 	}
 	if err := addRoute("128.0.0.0", "128.0.0.0", "0.0.0.0", tunIdx, 5); err != nil {
 		return tunIdx, cleanupRoutes, err
+	}
+
+	// Work-network CIDRs point at the TUN interface with a lower metric so they
+	// win over the bypassLan pins above; the SOCKS layer then dials them via the
+	// work-network SSH pool.
+	for _, cidr := range workRoutes {
+		cidr = strings.TrimSpace(cidr)
+		if cidr == "" {
+			continue
+		}
+		dest, mask, err := cidrToDestMask(cidr)
+		if err != nil {
+			return tunIdx, cleanupRoutes, err
+		}
+		if err := addRoute(dest, mask, "0.0.0.0", tunIdx, 3); err != nil {
+			return tunIdx, cleanupRoutes, err
+		}
 	}
 	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "address", "interface="+tunName, "address=fc00::1/126", "store=active")
 	_, _ = runHiddenCmd("netsh", "interface", "ipv6", "set", "interface", tunName, "metric=1")
@@ -199,8 +218,8 @@ func openBrowser(url string) {
 }
 
 var (
-	modWininet              = windows.NewLazySystemDLL("wininet.dll")
-	procInternetSetOptionW  = modWininet.NewProc("InternetSetOptionW")
+	modWininet             = windows.NewLazySystemDLL("wininet.dll")
+	procInternetSetOptionW = modWininet.NewProc("InternetSetOptionW")
 )
 
 const (
@@ -213,14 +232,54 @@ func notifyWinInetProxyChanged() {
 	_, _, _ = procInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
 }
 
-func setWindowsSystemProxy(enable bool, httpAddr string) {
+func setWindowsSystemProxy(enable bool, httpAddr string, workRoutes []string) {
 	regKey := `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 	if enable {
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyServer", "/t", "REG_SZ", "/d", httpAddr, "/f")
-		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;172.16.*;192.168.*;<local>", "/f")
+		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", proxyOverride(workRoutes), "/f")
 	} else {
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
 	}
 	notifyWinInetProxyChanged()
+}
+
+// proxyOverride builds the WinINET bypass list. Work-network CIDRs must NOT be
+// bypassed in system-proxy mode, otherwise the browser would connect to them
+// directly (via the physical gateway) instead of through the work-network pool.
+func proxyOverride(workRoutes []string) string {
+	drop10, drop172, drop192 := false, false, false
+	for _, raw := range workRoutes {
+		cidr, err := normalizeCIDRString(raw)
+		if err != nil {
+			continue
+		}
+		ip, _, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		ip4 := ip.To4()
+		if ip4 == nil {
+			continue
+		}
+		switch {
+		case ip4[0] == 10:
+			drop10 = true
+		case ip4[0] == 172 && ip4[1] == 16:
+			drop172 = true
+		case ip4[0] == 192 && ip4[1] == 168:
+			drop192 = true
+		}
+	}
+	parts := []string{"localhost", "127.*", "<local>"}
+	if !drop10 {
+		parts = append(parts, "10.*")
+	}
+	if !drop172 {
+		parts = append(parts, "172.16.*")
+	}
+	if !drop192 {
+		parts = append(parts, "192.168.*")
+	}
+	return strings.Join(parts, ";")
 }
