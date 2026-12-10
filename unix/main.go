@@ -527,7 +527,7 @@ func main() {
 		}
 		uiURL := fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), authToken)
 		fmt.Println("==========================================")
-		fmt.Printf("  SSH Direct VPN (%s/%s) v1.5.2\n", runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("  SSH Direct VPN (%s/%s) v1.5.3\n", runtime.GOOS, runtime.GOARCH)
 		fmt.Println("  控制面板:", uiURL)
 		fmt.Println("  配置文件:", configFilePath())
 		fmt.Println("==========================================")
