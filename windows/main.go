@@ -525,7 +525,7 @@ func main() {
 	port := ln.Addr().(*net.TCPAddr).Port
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, authToken)
 	fmt.Println("==========================================")
-	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.5.2")
+	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.5.3")
 	fmt.Println("  控制面板:", uiURL)
 	fmt.Println("  按 Ctrl+C 或关闭此窗口将自动断开并恢复路由")
 	fmt.Println("==========================================")
