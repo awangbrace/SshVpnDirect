@@ -19,13 +19,19 @@ if [ "$IN_CONTAINER" -eq 1 ]; then
   sysctl net.ipv4.tcp_congestion_control 2>/dev/null || true
 else
   cat << 'EOF' > /etc/sysctl.d/99-ssh-vpn-bbr.conf
+# SshVpnDirect: BBR + enlarged TCP buffers for long-fat SSH tunnels
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.ipv4.tcp_fastopen = 3
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.ipv4.tcp_rmem = 4096 87380 16777216
-net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 8192
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.ipv4.tcp_rmem = 4096 262144 67108864
+net.ipv4.tcp_wmem = 4096 262144 67108864
+# Keep cwnd across idle periods (VPN tunnels are bursty), probe PMTU for tunnels
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
 EOF
   sysctl --system >/dev/null
   echo "当前拥塞控制算法: $(sysctl -n net.ipv4.tcp_congestion_control)"
@@ -37,8 +43,8 @@ SSHD_TUNE=$(cat << 'EOF'
 UseDNS no
 AllowTcpForwarding yes
 GatewayPorts no
-MaxSessions 64
-MaxStartups 30:50:100
+MaxSessions 128
+MaxStartups 100:30:200
 Compression no
 TCPKeepAlive yes
 ClientAliveInterval 30

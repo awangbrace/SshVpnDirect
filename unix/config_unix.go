@@ -8,6 +8,21 @@ import (
 	"path/filepath"
 )
 
+// EndpointConfig describes one SSH endpoint. The top-level Profile fields are the
+// default endpoint (usually the internet exit); Work reuses this shape for the
+// optional second endpoint that can reach the intranet.
+type EndpointConfig struct {
+	Host             string `json:"host"`
+	Port             int    `json:"port"`
+	Username         string `json:"username"`
+	AuthType         string `json:"authType"` // "private_key" or "password"
+	Password         string `json:"password"`
+	PrivateKeyPem    string `json:"privateKeyPem"`
+	KeyPassphrase    string `json:"keyPassphrase"`
+	ExpectedHostHash string `json:"expectedHostHash"`
+	PoolSize         int    `json:"poolSize"`
+}
+
 type Profile struct {
 	Host             string `json:"host"`
 	Port             int    `json:"port"`
@@ -25,6 +40,12 @@ type Profile struct {
 	DnsServer        string `json:"dnsServer"`
 	DnsPort          int    `json:"dnsPort"`
 	PoolSize         int    `json:"poolSize"`
+
+	// 工作网第二出口（可选）。命中 WorkRoutes / WorkDomains 的目标走 Work 这台 SSH，
+	// 其余目标仍走上面的默认出口。Work.Host 留空即保持旧的单出口行为。
+	Work        EndpointConfig `json:"work"`
+	WorkRoutes  []string       `json:"workRoutes"`  // CIDR 列表，如 172.16.0.0/12
+	WorkDomains []string       `json:"workDomains"` // 域名后缀列表，如 corp.example.com
 }
 
 var customConfigPath string
@@ -41,6 +62,24 @@ func defaultProfile() Profile {
 		DnsServer:       "8.8.8.8",
 		DnsPort:         53,
 		PoolSize:        3,
+		Work: EndpointConfig{
+			Port:     22,
+			AuthType: "private_key",
+			PoolSize: 2,
+		},
+	}
+}
+
+// normalizeEndpoint fills safe defaults for a secondary endpoint.
+func normalizeEndpoint(e *EndpointConfig, defaultPool int) {
+	if e.Port <= 0 || e.Port > 65535 {
+		e.Port = 22
+	}
+	if e.AuthType != "password" && e.AuthType != "private_key" {
+		e.AuthType = "private_key"
+	}
+	if e.PoolSize < 1 || e.PoolSize > 4 {
+		e.PoolSize = defaultPool
 	}
 }
 
@@ -91,5 +130,6 @@ func loadProfile() Profile {
 	if p.PoolSize < 1 || p.PoolSize > 4 {
 		p.PoolSize = 3
 	}
+	normalizeEndpoint(&p.Work, 2)
 	return p
 }

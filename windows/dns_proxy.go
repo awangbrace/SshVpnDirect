@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
 )
 
 type dnsCacheEntry struct {
@@ -22,7 +21,7 @@ type dnsCacheEntry struct {
 //   - Domestic domains (when bypassChina is enabled): UDP via physical NIC to 223.5.5.5:53, verified against China IPv4 table.
 //   - AAAA queries: return clean NOERROR empty answer so clients stay on the IPv4 SSH tunnel without IPv6 stalls.
 type LocalDNSProxy struct {
-	sshClient   *SSHPool
+	dialer      Dialer
 	router      *ChinaIPRouter
 	physIfIdx   uint32
 	bypassChina bool
@@ -36,7 +35,7 @@ type LocalDNSProxy struct {
 	closed  chan struct{}
 }
 
-func StartLocalDNSProxy(listenIP string, sshClient *SSHPool, router *ChinaIPRouter, physIfIdx uint32, bypassChina bool, dnsServer string, dnsPort int) (*LocalDNSProxy, error) {
+func StartLocalDNSProxy(listenIP string, dialer Dialer, router *ChinaIPRouter, physIfIdx uint32, bypassChina bool, dnsServer string, dnsPort int) (*LocalDNSProxy, error) {
 	if strings.TrimSpace(dnsServer) == "" {
 		dnsServer = "8.8.8.8"
 	}
@@ -62,7 +61,7 @@ func StartLocalDNSProxy(listenIP string, sshClient *SSHPool, router *ChinaIPRout
 	tcpLn, _ := net.Listen("tcp4", net.JoinHostPort(listenIP, "53"))
 
 	p := &LocalDNSProxy{
-		sshClient:   sshClient,
+		dialer:      dialer,
 		router:      router,
 		physIfIdx:   physIfIdx,
 		bypassChina: bypassChina,
@@ -205,7 +204,7 @@ func (p *LocalDNSProxy) handleQuery(q []byte) []byte {
 
 func (p *LocalDNSProxy) queryUpstreamTCP(q []byte) ([]byte, error) {
 	addr := net.JoinHostPort(p.dnsServer, strconv.Itoa(p.dnsPort))
-	conn, err := p.sshClient.Dial("tcp", addr)
+	conn, err := p.dialer.Dial("tcp", addr)
 	if err != nil {
 		return nil, err
 	}

@@ -15,11 +15,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
 )
 
 type EmbeddedSocks5 struct {
-	sshClient   *SSHPool
+	dialer      Dialer
 	router      *ChinaIPRouter
 	physIfIdx   uint32
 	bypassChina bool
@@ -75,14 +74,14 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-func StartEmbeddedSocks5(sshClient *SSHPool, router *ChinaIPRouter, physIfIdx uint32, bypassChina, bypassLan bool, listenPort int, requireAuth bool) (*EmbeddedSocks5, int, error) {
+func StartEmbeddedSocks5(dialer Dialer, router *ChinaIPRouter, physIfIdx uint32, bypassChina, bypassLan bool, listenPort int, requireAuth bool) (*EmbeddedSocks5, int, error) {
 	listenAddr := fmt.Sprintf("127.0.0.1:%d", listenPort)
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, 0, err
 	}
 	s := &EmbeddedSocks5{
-		sshClient:   sshClient,
+		dialer:      dialer,
 		router:      router,
 		physIfIdx:   physIfIdx,
 		bypassChina: bypassChina,
@@ -231,10 +230,14 @@ func (s *EmbeddedSocks5) handleConn(conn net.Conn) {
 	}
 	targetPort := int(binary.BigEndian.Uint16(portBuf))
 
-	// 4. Route decision: Direct (China/LAN) vs Proxy (SSH)
+	// 4. Route decision: work endpoint > direct (China/LAN) > default SSH
 	direct := false
 	connectHost := targetHost
-	if s.router != nil {
+	isWork := false
+	if wr, ok := s.dialer.(workTargetRouter); ok {
+		isWork = wr.IsWorkTarget(targetHost)
+	}
+	if !isWork && s.router != nil {
 		direct, connectHost = s.router.ResolveRoute(targetHost, s.bypassChina, s.bypassLan)
 	}
 
@@ -247,8 +250,10 @@ func (s *EmbeddedSocks5) handleConn(conn net.Conn) {
 			Control: bindSocketToInterface(s.physIfIdx),
 		}
 		remote, err = d.Dial("tcp4", addr)
+	} else if s.dialer != nil {
+		remote, err = s.dialer.Dial("tcp", addr)
 	} else {
-		remote, err = s.sshClient.Dial("tcp", addr)
+		err = fmt.Errorf("SSH 隧道尚未就绪")
 	}
 	if err != nil {
 		s.sendReply(conn, 0x05)
@@ -288,7 +293,6 @@ func (s *EmbeddedSocks5) sendReply(conn net.Conn, rep byte) {
 	_, _ = conn.Write([]byte{0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 }
 
-
 type EmbeddedHTTPProxy struct {
 	socks *EmbeddedSocks5
 	ln    net.Listener
@@ -326,7 +330,11 @@ func (h *EmbeddedHTTPProxy) Stop() {
 func (h *EmbeddedHTTPProxy) dialTarget(targetHost, targetPort string) (net.Conn, bool, error) {
 	direct := false
 	connectHost := targetHost
-	if h.socks.router != nil {
+	isWork := false
+	if wr, ok := h.socks.dialer.(workTargetRouter); ok {
+		isWork = wr.IsWorkTarget(targetHost)
+	}
+	if !isWork && h.socks.router != nil {
 		direct, connectHost = h.socks.router.ResolveRoute(targetHost, h.socks.bypassChina, h.socks.bypassLan)
 	}
 	addr := net.JoinHostPort(connectHost, targetPort)
@@ -338,7 +346,10 @@ func (h *EmbeddedHTTPProxy) dialTarget(targetHost, targetPort string) (net.Conn,
 		c, err := d.Dial("tcp4", addr)
 		return c, true, err
 	}
-	c, err := h.socks.sshClient.Dial("tcp", addr)
+	if h.socks.dialer == nil {
+		return nil, false, fmt.Errorf("SSH 隧道尚未就绪")
+	}
+	c, err := h.socks.dialer.Dial("tcp", addr)
 	return c, false, err
 }
 
