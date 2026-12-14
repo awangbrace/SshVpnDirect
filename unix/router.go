@@ -27,9 +27,15 @@ type routeDecision struct {
 	expiresAt   time.Time
 }
 
+type directRule struct {
+	network *net.IPNet
+	domain  string
+}
+
 type ChinaIPRouter struct {
-	intervals []ipInterval
-	physIfIdx uint32
+	intervals   []ipInterval
+	physIfIdx   uint32
+	directRules []directRule
 
 	mu    sync.RWMutex
 	cache map[string]routeDecision
@@ -121,7 +127,75 @@ func isPrivateIPv4(ip uint32) bool {
 	}
 }
 
+// SetDirectHosts registers user-forced direct targets (IP, CIDR or domain suffix).
+// These always connect directly, even when the rest of the traffic is proxied.
+func (r *ChinaIPRouter) SetDirectHosts(hosts []string) {
+	for _, raw := range hosts {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			continue
+		}
+		if strings.Contains(h, "/") {
+			if _, n, err := net.ParseCIDR(h); err == nil {
+				r.directRules = append(r.directRules, directRule{network: n})
+				continue
+			}
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			r.directRules = append(r.directRules, directRule{network: &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}})
+			continue
+		}
+		r.directRules = append(r.directRules, directRule{domain: strings.ToLower(strings.TrimSuffix(h, "."))})
+	}
+}
+
+func (r *ChinaIPRouter) isDirectHost(host string) bool {
+	if len(r.directRules) == 0 {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, rule := range r.directRules {
+			if rule.network != nil && rule.network.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, rule := range r.directRules {
+		if rule.domain == "" {
+			continue
+		}
+		if d == rule.domain || strings.HasSuffix(d, "."+rule.domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeDirectHosts trims, drops empty entries and removes duplicates.
+func normalizeDirectHosts(hosts []string) []string {
+	seen := make(map[string]bool, len(hosts))
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
 func (r *ChinaIPRouter) ResolveRoute(host string, bypassChina, bypassLan bool) (bool, string) {
+	if r != nil && r.isDirectHost(host) {
+		return true, host
+	}
 	if !bypassChina && !bypassLan {
 		return false, host
 	}

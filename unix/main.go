@@ -227,8 +227,12 @@ func (a *AppState) connectPipeline(p Profile) error {
 	}
 
 	var router *ChinaIPRouter
-	if p.BypassChina || p.BypassLan {
+	if p.BypassChina || p.BypassLan || len(p.DirectHosts) > 0 {
 		router = NewChinaIPRouter(phys.IfIndex)
+		router.SetDirectHosts(p.DirectHosts)
+		if len(p.DirectHosts) > 0 {
+			a.logf("直连例外: %s", strings.Join(p.DirectHosts, ", "))
+		}
 		if p.BypassChina {
 			a.logf("分流模式: 绕过中国大陆 IP (%d 条合并网段 + 常见海外强制代理)", router.IntervalCount())
 		} else {
@@ -527,7 +531,7 @@ func main() {
 		}
 		uiURL := fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), authToken)
 		fmt.Println("==========================================")
-		fmt.Printf("  SSH Direct VPN (%s/%s) v1.5.3\n", runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("  SSH Direct VPN (%s/%s) v1.5.4\n", runtime.GOOS, runtime.GOARCH)
 		fmt.Println("  控制面板:", uiURL)
 		fmt.Println("  配置文件:", configFilePath())
 		fmt.Println("==========================================")

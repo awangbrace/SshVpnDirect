@@ -230,8 +230,12 @@ func (a *AppState) connectPipeline(p Profile) error {
 
 	// 4. Load China IPv4 router
 	var router *ChinaIPRouter
-	if p.BypassChina || p.BypassLan {
+	if p.BypassChina || p.BypassLan || len(p.DirectHosts) > 0 {
 		router = NewChinaIPRouter(phys.IfIndex)
+		router.SetDirectHosts(p.DirectHosts)
+		if len(p.DirectHosts) > 0 {
+			a.logf("直连例外: %s", strings.Join(p.DirectHosts, ", "))
+		}
 		if p.BypassChina {
 			a.logf("分流模式: 绕过中国大陆 IP (%d 条合并网段，国内直连 / 海外走 SSH)", router.IntervalCount())
 		} else {
@@ -277,7 +281,7 @@ func (a *AppState) connectPipeline(p Profile) error {
 				if workEnabled {
 					workRouteList = p.WorkRoutes
 				}
-				setWindowsSystemProxy(true, fmt.Sprintf("127.0.0.1:%d", actualHttpPort), workRouteList)
+				setWindowsSystemProxy(true, fmt.Sprintf("127.0.0.1:%d", actualHttpPort), workRouteList, p.DirectHosts)
 				a.mu.Lock()
 				a.sysProxySet = true
 				a.mu.Unlock()
@@ -382,7 +386,7 @@ func (a *AppState) cleanupResources() {
 	a.sshPool = nil
 	a.mu.Unlock()
 	if sysProxySet {
-		setWindowsSystemProxy(false, "", nil)
+		setWindowsSystemProxy(false, "", nil, nil)
 	}
 	if dnsProxy != nil {
 		dnsProxy.Stop()
@@ -525,7 +529,7 @@ func main() {
 	port := ln.Addr().(*net.TCPAddr).Port
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d/?token=%s", port, authToken)
 	fmt.Println("==========================================")
-	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.5.3")
+	fmt.Println("  SSH Direct VPN (Windows 11 x64) v1.5.4")
 	fmt.Println("  控制面板:", uiURL)
 	fmt.Println("  按 Ctrl+C 或关闭此窗口将自动断开并恢复路由")
 	fmt.Println("==========================================")

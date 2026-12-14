@@ -53,7 +53,7 @@
 <body>
 <header>
   <h1>SSH Direct VPN · 全平台</h1>
-  <span>v1.5.3 · TUN / 代理 + 绕过中国大陆 IP</span>
+  <span>v1.5.4 · TUN / 代理 + 绕过中国大陆 IP</span>
 </header>
 <div class="wrap">
   <div id="adminBanner" class="banner">
@@ -138,6 +138,10 @@
     </div>
     <label class="switch-row"><input id="bypassChina" type="checkbox" checked /> 绕过中国大陆 IP（国内直连，仅代理海外）</label>
     <label class="switch-row"><input id="bypassLan" type="checkbox" checked /> 绕过局域网地址 (10/8, 172.16/12, 192.168/16)</label>
+    <div class="field" style="margin-top:12px;">
+      <label>直连例外（IP / CIDR / 域名，每行一个；如 120.26.116.164）</label>
+      <textarea id="directHosts" rows="2" placeholder="120.26.116.164"></textarea>
+    </div>
     <div style="display:flex;gap:10px;margin-top:12px;">
       <button class="btn btn-outline" onclick="saveProfile()">保存配置 (0600 权限)</button>
     </div>
@@ -288,6 +292,7 @@ function readForm() {
     expectedHostHash: document.getElementById('expectedHostHash').value.trim(),
     bypassChina: document.getElementById('bypassChina').checked,
     bypassLan: document.getElementById('bypassLan').checked,
+    directHosts: splitLines(document.getElementById('directHosts').value),
     socksOnly: socksOnly,
     socksListenPort: parseInt(document.getElementById('socksListenPort').value, 10) || 10808,
     setSystemProxy: document.getElementById('setSystemProxy').checked,
@@ -320,6 +325,7 @@ function fillForm(p) {
   document.getElementById('expectedHostHash').value = p.expectedHostHash || '';
   document.getElementById('bypassChina').checked = !!p.bypassChina;
   document.getElementById('bypassLan').checked = !!p.bypassLan;
+  document.getElementById('directHosts').value = (p.directHosts || []).join('\n');
   document.getElementById('socksListenPort').value = p.socksListenPort || 10808;
   document.getElementById('setSystemProxy').checked = p.setSystemProxy !== false;
   document.getElementById('dnsServer').value = p.dnsServer || '8.8.8.8';
