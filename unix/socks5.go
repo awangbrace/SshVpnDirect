@@ -430,7 +430,19 @@ func (h *EmbeddedHTTPProxy) handleConn(conn net.Conn) {
 	if err := req.Write(&countingWriter{w: remote, counter: &h.socks.txBytes}); err != nil {
 		return
 	}
-	_, _ = io.Copy(&countingWriter{w: conn, counter: &h.socks.rxBytes}, remote)
+	// This handler serves one request per client connection, so the response
+	// must tell the browser not to reuse it. With a keep-alive upstream, the
+	// previous io.Copy blocked until the server closed, and the browser's next
+	// request sat unread behind it until the proxy timeout (tens of seconds).
+	resp, err := http.ReadResponse(bufio.NewReader(remote), req)
+	if err != nil {
+		return
+	}
+	resp.Close = true
+	if resp.ProtoAtLeast(1, 1) {
+		resp.Header.Set("Connection", "close")
+	}
+	_ = resp.Write(&countingWriter{w: conn, counter: &h.socks.rxBytes})
 }
 
 func buildTunnelYaml(tunName, tunIP string, socksPort int, user, pass string) string {
