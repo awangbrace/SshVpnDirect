@@ -44,6 +44,10 @@ type Profile struct {
 	DnsPort          int    `json:"dnsPort"`
 	PoolSize         int    `json:"poolSize"`
 
+	// DirectHosts 强制直连的目标（IP / CIDR / 域名），如 120.26.116.164。
+	// 命中后不走 SSH，也会加入 Windows 系统代理例外，让浏览器完全绕过本地代理。
+	DirectHosts []string `json:"directHosts"`
+
 	// 工作网第二出口（可选）。命中 WorkRoutes / WorkDomains 的目标走 Work 这台 SSH，
 	// 其余目标仍走上面的默认出口。Work.Host 留空即保持旧的单出口行为。
 	Work        EndpointConfig `json:"work"`
@@ -146,5 +150,6 @@ func loadProfileEncrypted() Profile {
 		p.PoolSize = 3
 	}
 	normalizeEndpoint(&p.Work, 2)
+	p.DirectHosts = normalizeDirectHosts(p.DirectHosts)
 	return p
 }

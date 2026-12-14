@@ -232,12 +232,12 @@ func notifyWinInetProxyChanged() {
 	_, _, _ = procInternetSetOptionW.Call(0, internetOptionRefresh, 0, 0)
 }
 
-func setWindowsSystemProxy(enable bool, httpAddr string, workRoutes []string) {
+func setWindowsSystemProxy(enable bool, httpAddr string, workRoutes, directHosts []string) {
 	regKey := `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 	if enable {
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyServer", "/t", "REG_SZ", "/d", httpAddr, "/f")
-		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", proxyOverride(workRoutes), "/f")
+		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", proxyOverride(workRoutes, directHosts), "/f")
 	} else {
 		_, _ = runHiddenCmd("reg", "add", regKey, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
 	}
@@ -247,7 +247,7 @@ func setWindowsSystemProxy(enable bool, httpAddr string, workRoutes []string) {
 // proxyOverride builds the WinINET bypass list. Work-network CIDRs must NOT be
 // bypassed in system-proxy mode, otherwise the browser would connect to them
 // directly (via the physical gateway) instead of through the work-network pool.
-func proxyOverride(workRoutes []string) string {
+func proxyOverride(workRoutes, directHosts []string) string {
 	drop10, drop172, drop192 := false, false, false
 	for _, raw := range workRoutes {
 		cidr, err := normalizeCIDRString(raw)
@@ -281,5 +281,38 @@ func proxyOverride(workRoutes []string) string {
 	if !drop192 {
 		parts = append(parts, "192.168.*")
 	}
+	for _, h := range directHosts {
+		if v := winInetHostPattern(h); v != "" {
+			parts = append(parts, v)
+		}
+	}
 	return strings.Join(parts, ";")
+}
+
+// winInetHostPattern converts a user direct-host entry into WinINET override
+// syntax. Exact IPs and domains pass through; a CIDR becomes an octet wildcard
+// (e.g. 120.26.0.0/16 -> 120.26.*), which is the closest WinINET equivalent.
+func winInetHostPattern(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return ""
+	}
+	if _, n, err := net.ParseCIDR(h); err == nil {
+		ones, _ := n.Mask.Size()
+		ip4 := n.IP.To4()
+		if ip4 == nil {
+			return ""
+		}
+		full := ones / 8
+		if full >= 4 {
+			return ip4.String()
+		}
+		parts := make([]string, 0, full+1)
+		for i := 0; i < full; i++ {
+			parts = append(parts, strconv.Itoa(int(ip4[i])))
+		}
+		parts = append(parts, "*")
+		return strings.Join(parts, ".")
+	}
+	return h
 }
