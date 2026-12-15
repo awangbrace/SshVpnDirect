@@ -430,6 +430,10 @@ func (h *EmbeddedHTTPProxy) handleConn(conn net.Conn) {
 	if err := req.Write(&countingWriter{w: remote, counter: &h.socks.txBytes}); err != nil {
 		return
 	}
+	if isUpgradeRequest(req) {
+		h.relayUpgrade(conn, br, remote)
+		return
+	}
 	// This handler serves one request per client connection, so the response
 	// must tell the browser not to reuse it. With a keep-alive upstream, the
 	// previous io.Copy blocked until the server closed, and the browser's next
@@ -443,6 +447,70 @@ func (h *EmbeddedHTTPProxy) handleConn(conn net.Conn) {
 		resp.Header.Set("Connection", "close")
 	}
 	_ = resp.Write(&countingWriter{w: conn, counter: &h.socks.rxBytes})
+}
+
+// isUpgradeRequest reports whether the request asks to switch protocols
+// (WebSocket, or any other Upgrade handshake).
+func isUpgradeRequest(req *http.Request) bool {
+	if req.Header.Get("Upgrade") == "" {
+		return false
+	}
+	for _, v := range req.Header.Values("Connection") {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// relayUpgrade forwards the upstream's response headers and, after a 101
+// Switching Protocols, relays bytes in both directions until either side
+// closes. A WebSocket cannot use the one-request-per-connection path: after
+// the handshake the same TCP streams stay open for the tunnel's lifetime.
+func (h *EmbeddedHTTPProxy) relayUpgrade(conn net.Conn, client *bufio.Reader, remote net.Conn) {
+	rbr := bufio.NewReader(remote)
+	var head strings.Builder
+	statusCode := 0
+	for {
+		line, err := rbr.ReadString('\n')
+		if err != nil {
+			return
+		}
+		head.WriteString(line)
+		if statusCode == 0 {
+			if fields := strings.Fields(line); len(fields) >= 2 {
+				statusCode, _ = strconv.Atoi(fields[1])
+			}
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	out := &countingWriter{w: conn, counter: &h.socks.rxBytes}
+	if _, err := io.WriteString(out, head.String()); err != nil {
+		return
+	}
+	if statusCode != http.StatusSwitchingProtocols {
+		// The upgrade was refused (401/400/...): deliver the rest and close.
+		_, _ = io.Copy(out, rbr)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&countingWriter{w: remote, counter: &h.socks.txBytes}, client)
+		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(out, rbr)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+	wg.Wait()
 }
 
 func buildTunnelYaml(tunName, tunIP string, socksPort int, user, pass string) string {
