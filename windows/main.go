@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ var uiHTML string
 
 type AppState struct {
 	mu                 sync.Mutex
+	connGen            atomic.Uint64
 	status             string
 	detail             string
 	isAdmin            bool
@@ -91,10 +93,14 @@ func (a *AppState) connect(p Profile) error {
 	_ = saveProfileEncrypted(p)
 
 	a.disconnect("正在重置旧连接…")
+	gen := a.connGen.Add(1)
 	a.setStatus("connecting", "正在建立 SSH 隧道…")
 
 	go func() {
-		if err := a.connectPipeline(p); err != nil {
+		if err := a.connectPipeline(p, gen); err != nil {
+			if a.connGen.Load() != gen {
+				return
+			}
 			a.logf("连接失败: %v", err)
 			a.cleanupResources()
 			a.setStatus("error", "连接失败: "+err.Error())
@@ -103,7 +109,7 @@ func (a *AppState) connect(p Profile) error {
 	return nil
 }
 
-func (a *AppState) connectPipeline(p Profile) error {
+func (a *AppState) connectPipeline(p Profile, gen uint64) error {
 	// 1. Capture physical default route (only required for Wintun VPN mode)
 	var phys PhysicalRoute
 	var err error
@@ -150,13 +156,20 @@ func (a *AppState) connectPipeline(p Profile) error {
 	}
 
 	var (
-		stateMu  sync.Mutex
-		defPool  *SSHPool
-		workPool *SSHPool
+		stateMu        sync.Mutex
+		defPool        *SSHPool
+		workPool       *SSHPool
+		boundSocksPort int
+		boundHttpPort  int
+		pipelineReady  atomic.Bool
 	)
 	updatePoolStatus := func() {
+		if !pipelineReady.Load() || a.connGen.Load() != gen {
+			return
+		}
 		stateMu.Lock()
 		dp, wp := defPool, workPool
+		sPort, hPort := boundSocksPort, boundHttpPort
 		stateMu.Unlock()
 		a.mu.Lock()
 		curStatus := a.status
@@ -180,7 +193,11 @@ func (a *AppState) connectPipeline(p Profile) error {
 		if totalAlive == 0 {
 			a.setStatus("connecting", fmt.Sprintf("断线自动重连中 (%s)…", summary))
 		} else if p.SocksOnly {
-			a.setStatus("connected", fmt.Sprintf("代理运行中 (%s | %s)", modeLabel, summary))
+			if hPort > 0 {
+				a.setStatus("connected", fmt.Sprintf("代理运行中 (%s | %s): SOCKS5 :%d / HTTP :%d", modeLabel, summary, sPort, hPort))
+			} else {
+				a.setStatus("connected", fmt.Sprintf("代理运行中 (%s | %s): SOCKS5 :%d", modeLabel, summary, sPort))
+			}
 		} else {
 			endpoint := sshHost
 			port := p.Port
@@ -205,8 +222,10 @@ func (a *AppState) connectPipeline(p Profile) error {
 			a.mu.Lock()
 			a.learnedFingerprint = fp
 			a.mu.Unlock()
+			stateMu.Lock()
 			p.ExpectedHostHash = fp
 			_ = saveProfileEncrypted(p)
+			stateMu.Unlock()
 		}
 		defCfg, err = buildEndpointSSHConfig(EndpointConfig{
 			Host:             p.Host,
@@ -234,8 +253,10 @@ func (a *AppState) connectPipeline(p Profile) error {
 	if workEnabled {
 		onWorkFP := func(fp string) {
 			a.logf("工作网 SSH 首次连接已自动锁定服务器指纹: %s", fp)
+			stateMu.Lock()
 			p.Work.ExpectedHostHash = fp
 			_ = saveProfileEncrypted(p)
+			stateMu.Unlock()
 		}
 		var cfgErr error
 		workCfg, cfgErr = buildEndpointSSHConfig(p.Work, onWorkFP)
@@ -285,6 +306,16 @@ func (a *AppState) connectPipeline(p Profile) error {
 		}()
 	}
 	wg.Wait()
+
+	if a.connGen.Load() != gen {
+		if defPool != nil {
+			defPool.Close()
+		}
+		if workPool != nil {
+			workPool.Close()
+		}
+		return nil
+	}
 
 	if defPool == nil && workPool == nil {
 		if mainEnabled && workEnabled {
@@ -397,7 +428,12 @@ func (a *AppState) connectPipeline(p Profile) error {
 			}
 		}
 		a.logf("本地 SOCKS5 代理已就绪: socks5://127.0.0.1:%d (%s)", socksPort, modeLabel)
-		a.setStatus("connected", fmt.Sprintf("代理运行中 (%s): SOCKS5 :%d / HTTP :%d", modeLabel, socksPort, actualHttpPort))
+		stateMu.Lock()
+		boundSocksPort = socksPort
+		boundHttpPort = actualHttpPort
+		stateMu.Unlock()
+		pipelineReady.Store(true)
+		updatePoolStatus()
 	} else {
 		a.logf("内置认证 SOCKS5 桥接已启动 (127.0.0.1:%d)", socksPort)
 
@@ -467,7 +503,8 @@ func (a *AppState) connectPipeline(p Profile) error {
 		a.dnsProxy = dp
 		a.mu.Unlock()
 		_, _ = runHiddenCmd("ipconfig", "/flushdns")
-		a.setStatus("connected", fmt.Sprintf("VPN 已连接 (%s): %s:%d", modeLabel, sshHost, p.Port))
+		pipelineReady.Store(true)
+		updatePoolStatus()
 		a.logf("内置真实 DNS 代理已启动 (198.18.0.1:53 -> SSH TCP %s:%d，无 FakeIP)", dnsSrv, dnsPort)
 	}
 
@@ -522,6 +559,7 @@ func (a *AppState) cleanupResources() {
 }
 
 func (a *AppState) disconnect(reason string) {
+	a.connGen.Add(1)
 	a.cleanupResources()
 	a.setStatus("disconnected", reason)
 	a.logf("%s", reason)

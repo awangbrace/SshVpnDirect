@@ -173,11 +173,13 @@ func (p *LocalDNSProxy) handleQuery(q []byte) []byte {
 	p.mu.RUnlock()
 
 	var resp []byte
+	var cnFallback []byte
 	var err error
 
 	if p.bypassChina && qtype == 1 && !isForceProxyDomain(qname) && p.router != nil {
-		// Try domestic DNS first; accept ONLY if it returns a genuine public China IPv4
+		// Try domestic DNS first; accept immediately ONLY if it returns a genuine public China IPv4
 		if cnResp, cnErr := p.queryDomesticUDP(q); cnErr == nil && len(cnResp) >= 12 {
+			cnFallback = cnResp
 			if hasPublicChinaIPv4Answer(cnResp, p.router) {
 				resp = cnResp
 			}
@@ -187,6 +189,17 @@ func (p *LocalDNSProxy) handleQuery(q []byte) []byte {
 	if len(resp) == 0 {
 		resp, err = p.queryUpstreamTCP(q)
 		if err != nil || len(resp) < 12 {
+			// When main SSH is temporarily down, fall back to domestic/local UDP DNS
+			// without caching so work/internal domains keep resolving and overseas
+			// domains recover immediately once main SSH reconnects.
+			if len(cnFallback) >= 12 {
+				return cnFallback
+			}
+			if !isForceProxyDomain(qname) {
+				if fb, fbErr := p.queryDomesticUDP(q); fbErr == nil && len(fb) >= 12 {
+					return fb
+				}
+			}
 			return buildServFail(q)
 		}
 	}

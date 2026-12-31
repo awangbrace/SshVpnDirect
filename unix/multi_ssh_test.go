@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
 
 func TestNormalizeCIDRString(t *testing.T) {
 	cases := []struct {
@@ -55,4 +62,48 @@ func TestMultiSSHIsWorkTarget(t *testing.T) {
 			t.Fatalf("IsWorkTarget(%q)=%v want %v", host, got, want)
 		}
 	}
+}
+
+func TestMultiSSHDialWhenDefaultNil(t *testing.T) {
+	m, err := NewMultiSSH(nil, nil, []string{"172.16.0.0/12"}, []string{"corp.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Dial("tcp", "8.8.8.8:443"); err == nil || !strings.Contains(err.Error(), "主 SSH") {
+		t.Fatalf("expected main SSH not ready error, got: %v", err)
+	}
+}
+
+func TestNewSSHPoolAsyncAndClose(t *testing.T) {
+	// Bind and immediately close an ephemeral TCP port so dialOne gets fast ECONNREFUSED.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfg := &ssh.ClientConfig{
+		User:            "test",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         500 * time.Millisecond,
+	}
+	pool := NewSSHPoolAsync(addr, cfg, 0, 2, "主 SSH", func(string, ...any) {}, nil)
+	defer pool.Close()
+
+	alive, total := pool.AliveCount()
+	if alive != 0 || total != 2 {
+		t.Fatalf("AliveCount() = (%d,%d), want (0,2)", alive, total)
+	}
+
+	m, err := NewMultiSSH(nil, pool, []string{"172.16.0.0/12"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, tot := m.AliveCount(); a != 0 || tot != 2 {
+		t.Fatalf("MultiSSH.AliveCount() = (%d,%d), want (0,2)", a, tot)
+	}
+	// Give background reconnect goroutines a brief moment to exercise retry path under -race
+	time.Sleep(50 * time.Millisecond)
+	m.Close()
 }
