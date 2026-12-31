@@ -142,7 +142,12 @@ func (m *MultiSSH) Dial(network, addr string) (net.Conn, error) {
 		}
 	}
 	if pool == nil {
-		return nil, fmt.Errorf("SSH 隧道尚未就绪")
+		if m.Work != nil {
+			if host, _, err := net.SplitHostPort(addr); err == nil && m.IsWorkTarget(host) {
+				return nil, fmt.Errorf("工作网 SSH 隧道尚未就绪")
+			}
+		}
+		return nil, fmt.Errorf("主 SSH 隧道尚未就绪（正在重连或未配置）")
 	}
 	return pool.Dial(network, addr)
 }

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 //go:embed ui.html
@@ -72,11 +74,18 @@ func (a *AppState) connect(p Profile) error {
 	if !p.SocksOnly && !a.isAdmin {
 		return fmt.Errorf("VPN 模式需要 root/sudo 权限；普通权限可切换为「仅代理模式」")
 	}
-	if strings.TrimSpace(p.Host) == "" || strings.TrimSpace(p.Username) == "" {
-		return fmt.Errorf("请填写 SSH 服务器地址和用户名")
+	mainCfgSet := strings.TrimSpace(p.Host) != ""
+	workCfgSet := strings.TrimSpace(p.Work.Host) != ""
+	if !mainCfgSet && !workCfgSet {
+		return fmt.Errorf("请至少填写主 SSH 或工作网 SSH 服务器地址")
 	}
-	if p.Port <= 0 || p.Port > 65535 {
-		return fmt.Errorf("SSH 端口必须在 1-65535 之间")
+	if mainCfgSet {
+		if strings.TrimSpace(p.Username) == "" {
+			return fmt.Errorf("请填写主 SSH 用户名")
+		}
+		if p.Port <= 0 || p.Port > 65535 {
+			return fmt.Errorf("SSH 端口必须在 1-65535 之间")
+		}
 	}
 	_ = saveProfile(p)
 
@@ -107,7 +116,11 @@ func (a *AppState) connectPipeline(p Profile) error {
 	}
 
 	sshHost := strings.TrimSpace(p.Host)
+	mainEnabled := sshHost != ""
 	workEnabled := strings.TrimSpace(p.Work.Host) != ""
+	if !mainEnabled && !workEnabled {
+		return fmt.Errorf("请至少填写主 SSH 或工作网 SSH 服务器地址")
+	}
 	if workEnabled {
 		if strings.TrimSpace(p.Work.Username) == "" {
 			return fmt.Errorf("已填写工作网 SSH 地址，但用户名为空")
@@ -117,40 +130,14 @@ func (a *AppState) connectPipeline(p Profile) error {
 		}
 	}
 
-	sshServerIP := resolveIPv4(sshHost)
-	var workServerIP string
+	var sshServerIP, workServerIP string
+	if mainEnabled {
+		sshServerIP = resolveIPv4(sshHost)
+	}
 	if workEnabled {
 		workServerIP = resolveIPv4(p.Work.Host)
 	}
 
-	onDefaultFP := func(fp string) {
-		a.logf("主 SSH 首次连接已自动锁定服务器指纹: %s", fp)
-		a.mu.Lock()
-		a.learnedFingerprint = fp
-		a.mu.Unlock()
-		p.ExpectedHostHash = fp
-		_ = saveProfile(p)
-	}
-	defCfg, err := buildEndpointSSHConfig(EndpointConfig{
-		Host:             p.Host,
-		Port:             p.Port,
-		Username:         p.Username,
-		AuthType:         p.AuthType,
-		Password:         p.Password,
-		PrivateKeyPem:    p.PrivateKeyPem,
-		KeyPassphrase:    p.KeyPassphrase,
-		ExpectedHostHash: p.ExpectedHostHash,
-		PoolSize:         p.PoolSize,
-	}, onDefaultFP)
-	if err != nil {
-		return fmt.Errorf("主 SSH 配置无效: %w", err)
-	}
-
-	poolSize := p.PoolSize
-	if poolSize < 1 || poolSize > 4 {
-		poolSize = 3
-	}
-	targetAddr := net.JoinHostPort(sshHost, strconv.Itoa(p.Port))
 	modeLabel := "全局代理"
 	if p.BypassChina {
 		modeLabel = "国内直连"
@@ -158,59 +145,176 @@ func (a *AppState) connectPipeline(p Profile) error {
 	if workEnabled && len(p.WorkRoutes) > 0 {
 		modeLabel += fmt.Sprintf(" · 工作网 %d 段", len(p.WorkRoutes))
 	}
-	onPoolState := func(alive, total int) {
+
+	var (
+		stateMu  sync.Mutex
+		defPool  *SSHPool
+		workPool *SSHPool
+	)
+	updatePoolStatus := func() {
+		stateMu.Lock()
+		dp, wp := defPool, workPool
+		stateMu.Unlock()
 		a.mu.Lock()
 		curStatus := a.status
 		a.mu.Unlock()
 		if curStatus == "disconnected" {
 			return
 		}
-		if alive == 0 {
-			a.setStatus("connecting", fmt.Sprintf("断线自动重连中 (0/%d 隧道在线)…", total))
+		var parts []string
+		totalAlive := 0
+		if dp != nil {
+			al, tot := dp.AliveCount()
+			totalAlive += al
+			parts = append(parts, fmt.Sprintf("主 %d/%d", al, tot))
+		}
+		if wp != nil {
+			al, tot := wp.AliveCount()
+			totalAlive += al
+			parts = append(parts, fmt.Sprintf("工作网 %d/%d", al, tot))
+		}
+		summary := strings.Join(parts, " · ")
+		if totalAlive == 0 {
+			a.setStatus("connecting", fmt.Sprintf("断线自动重连中 (%s)…", summary))
 		} else if p.SocksOnly {
-			a.setStatus("connected", fmt.Sprintf("代理运行中 (%s · %d/%d 隧道)", modeLabel, alive, total))
+			a.setStatus("connected", fmt.Sprintf("代理运行中 (%s | %s)", modeLabel, summary))
 		} else {
-			a.setStatus("connected", fmt.Sprintf("VPN 已连接 (%s · %d/%d 隧道): %s:%d", modeLabel, alive, total, sshHost, p.Port))
+			endpoint := sshHost
+			port := p.Port
+			if !mainEnabled && workEnabled {
+				endpoint = strings.TrimSpace(p.Work.Host)
+				port = p.Work.Port
+			}
+			a.setStatus("connected", fmt.Sprintf("VPN 已连接 (%s | %s): %s:%d", modeLabel, summary, endpoint, port))
 		}
 	}
 
-	a.logf("正在建立主 SSH 隧道 %d 条并行连接 %s@%s (支持断线自动重连)…", poolSize, p.Username, targetAddr)
-	defPool, err := NewSSHPool(targetAddr, defCfg, phys.IfIndex, poolSize, "主 SSH", a.logf, onPoolState)
-	if err != nil {
-		return fmt.Errorf("SSH 连接失败: %w", err)
+	var defCfg *ssh.ClientConfig
+	var targetAddr string
+	poolSize := p.PoolSize
+	if poolSize < 1 || poolSize > 4 {
+		poolSize = 3
+	}
+	if mainEnabled {
+		onDefaultFP := func(fp string) {
+			a.logf("主 SSH 首次连接已自动锁定服务器指纹: %s", fp)
+			a.mu.Lock()
+			a.learnedFingerprint = fp
+			a.mu.Unlock()
+			p.ExpectedHostHash = fp
+			_ = saveProfile(p)
+		}
+		defCfg, err = buildEndpointSSHConfig(EndpointConfig{
+			Host:             p.Host,
+			Port:             p.Port,
+			Username:         p.Username,
+			AuthType:         p.AuthType,
+			Password:         p.Password,
+			PrivateKeyPem:    p.PrivateKeyPem,
+			KeyPassphrase:    p.KeyPassphrase,
+			ExpectedHostHash: p.ExpectedHostHash,
+			PoolSize:         p.PoolSize,
+		}, onDefaultFP)
+		if err != nil {
+			return fmt.Errorf("主 SSH 配置无效: %w", err)
+		}
+		targetAddr = net.JoinHostPort(sshHost, strconv.Itoa(p.Port))
 	}
 
-	var workPool *SSHPool
+	var workCfg *ssh.ClientConfig
+	var workTargetAddr string
+	workPoolSize := p.Work.PoolSize
+	if workPoolSize < 1 || workPoolSize > 4 {
+		workPoolSize = 2
+	}
 	if workEnabled {
 		onWorkFP := func(fp string) {
 			a.logf("工作网 SSH 首次连接已自动锁定服务器指纹: %s", fp)
 			p.Work.ExpectedHostHash = fp
 			_ = saveProfile(p)
 		}
-		workCfg, cfgErr := buildEndpointSSHConfig(p.Work, onWorkFP)
+		var cfgErr error
+		workCfg, cfgErr = buildEndpointSSHConfig(p.Work, onWorkFP)
 		if cfgErr != nil {
-			defPool.Close()
 			return fmt.Errorf("工作网 SSH 配置无效: %w", cfgErr)
 		}
-		workPoolSize := p.Work.PoolSize
-		if workPoolSize < 1 || workPoolSize > 4 {
-			workPoolSize = 2
+		workTargetAddr = net.JoinHostPort(strings.TrimSpace(p.Work.Host), strconv.Itoa(p.Work.Port))
+	}
+
+	// Connect main SSH and work SSH independently in parallel so a failure in one
+	// never blocks or tears down the other.
+	var wg sync.WaitGroup
+	var defErr, workErr error
+	if mainEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.logf("正在建立主 SSH 隧道 %d 条并行连接 %s@%s (支持断线自动重连)…", poolSize, p.Username, targetAddr)
+			dp, e := NewSSHPool(targetAddr, defCfg, phys.IfIndex, poolSize, "主 SSH", a.logf, func(alive, total int) {
+				updatePoolStatus()
+			})
+			if e != nil {
+				defErr = e
+				return
+			}
+			stateMu.Lock()
+			defPool = dp
+			stateMu.Unlock()
+		}()
+	}
+	if workEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.logf("正在建立工作网 SSH 隧道 %d 条并行连接 %s@%s (分流网段 %d 条)…", workPoolSize, p.Work.Username, workTargetAddr, len(p.WorkRoutes))
+			wp, e := NewSSHPool(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, "工作网 SSH", a.logf, func(alive, total int) {
+				a.logf("工作网 SSH 隧道状态: %d/%d 在线", alive, total)
+				updatePoolStatus()
+			})
+			if e != nil {
+				workErr = e
+				return
+			}
+			stateMu.Lock()
+			workPool = wp
+			stateMu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	if defPool == nil && workPool == nil {
+		if mainEnabled && workEnabled {
+			return fmt.Errorf("主 SSH 与工作网 SSH 均连接失败 | 主: %v | 工作网: %v", defErr, workErr)
 		}
-		workTargetAddr := net.JoinHostPort(strings.TrimSpace(p.Work.Host), strconv.Itoa(p.Work.Port))
-		a.logf("正在建立工作网 SSH 隧道 %s@%s (分流网段 %d 条)…", p.Work.Username, workTargetAddr, len(p.WorkRoutes))
-		wp, poolErr := NewSSHPool(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, "工作网 SSH", a.logf, func(alive, total int) {
-			a.logf("工作网 SSH 隧道状态: %d/%d 在线", alive, total)
+		if defErr != nil {
+			return fmt.Errorf("SSH 连接失败: %w", defErr)
+		}
+		return fmt.Errorf("工作网 SSH 连接失败: %w", workErr)
+	}
+
+	if mainEnabled && defPool == nil {
+		a.logf("警告: 主 SSH 首次连接失败 (%v)，已先保持工作网 SSH 正常可用，并在后台自动重连主 SSH…", defErr)
+		stateMu.Lock()
+		defPool = NewSSHPoolAsync(targetAddr, defCfg, phys.IfIndex, poolSize, "主 SSH", a.logf, func(alive, total int) {
+			updatePoolStatus()
 		})
-		if poolErr != nil {
-			defPool.Close()
-			return fmt.Errorf("工作网 SSH 连接失败: %w", poolErr)
-		}
-		workPool = wp
+		stateMu.Unlock()
+	}
+	if workEnabled && workPool == nil {
+		a.logf("警告: 工作网 SSH 首次连接失败 (%v)，已先保持主 SSH 正常可用，并在后台自动重连工作网 SSH…", workErr)
+		stateMu.Lock()
+		workPool = NewSSHPoolAsync(workTargetAddr, workCfg, phys.IfIndex, workPoolSize, "工作网 SSH", a.logf, func(alive, total int) {
+			a.logf("工作网 SSH 隧道状态: %d/%d 在线", alive, total)
+			updatePoolStatus()
+		})
+		stateMu.Unlock()
 	}
 
 	multi, err := NewMultiSSH(defPool, workPool, p.WorkRoutes, p.WorkDomains)
 	if err != nil {
-		defPool.Close()
+		if defPool != nil {
+			defPool.Close()
+		}
 		if workPool != nil {
 			workPool.Close()
 		}

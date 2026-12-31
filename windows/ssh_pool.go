@@ -85,6 +85,47 @@ func NewSSHPool(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, s
 	return p, nil
 }
 
+// NewSSHPoolAsync creates an SSHPool that connects all slots in the background with
+// exponential backoff, used when the peer endpoint is healthy and this endpoint should
+// keep retrying independently without blocking startup.
+func NewSSHPoolAsync(targetAddr string, sshCfg *ssh.ClientConfig, physIfIdx uint32, size int, label string, onLog func(string, ...any), onState func(alive, total int)) *SSHPool {
+	if size < 1 {
+		size = 1
+	}
+	if size > 4 {
+		size = 4
+	}
+	if label == "" {
+		label = "SSH"
+	}
+	cfgCopy := *sshCfg
+	cfgCopy.Config.SetDefaults()
+	cfgCopy.Config.Ciphers = []string{
+		"aes128-gcm@openssh.com",
+		"chacha20-poly1305@openssh.com",
+		"aes256-gcm@openssh.com",
+		"aes128-ctr",
+		"aes256-ctr",
+	}
+	p := &SSHPool{
+		targetAddr:   targetAddr,
+		sshCfg:       &cfgCopy,
+		physIfIdx:    physIfIdx,
+		size:         size,
+		label:        label,
+		onLog:        onLog,
+		onState:      onState,
+		clients:      make([]*ssh.Client, size),
+		reconnecting: make([]bool, size),
+		stopCh:       make(chan struct{}),
+	}
+	for i := 0; i < size; i++ {
+		go p.reconnectSlot(i)
+	}
+	go p.keepAliveLoop()
+	return p
+}
+
 func (p *SSHPool) dialOne() (*ssh.Client, error) {
 	dialer := &net.Dialer{
 		Timeout:   12 * time.Second,
