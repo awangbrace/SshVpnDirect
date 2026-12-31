@@ -8,7 +8,7 @@ import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UserInfo
 import com.sshvpn.direct.model.AuthType
-import com.sshvpn.direct.model.SshProfile
+import com.sshvpn.direct.model.SshEndpoint
 import java.security.MessageDigest
 import java.util.Properties
 import java.util.concurrent.ExecutorService
@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * and automatic background reconnection with exponential backoff.
  */
 class SshSessionManager(
+    val label: String = "主 SSH",
     private val onLog: (String) -> Unit,
     private val onHostFingerprintLearned: (String) -> Unit,
     private val onPoolStateChanged: (alive: Int, total: Int) -> Unit
@@ -31,8 +32,11 @@ class SshSessionManager(
     private val closed = AtomicBoolean(false)
     private val rrCounter = AtomicInteger(0)
     private val lock = Any()
+    private val fpLock = Any()
 
-    private var activeProfile: SshProfile? = null
+    private var activeEndpoint: SshEndpoint? = null
+    private var keepAliveSec: Int = 15
+
     @Volatile
     private var pinnedFingerprint: String = ""
 
@@ -43,12 +47,45 @@ class SshSessionManager(
     private var reconnectPool: ExecutorService? = null
     private var monitorScheduler: ScheduledExecutorService? = null
 
-    fun connect(profile: SshProfile) {
+    fun connect(endpoint: SshEndpoint, keepAliveIntervalSec: Int = 15) {
+        initPool(endpoint, keepAliveIntervalSec)
+        onLog("正在建立 $label 隧道 $poolSize 条并行连接 ${endpoint.username}@${endpoint.host}:${endpoint.port} (支持断线自动重连)…")
+
+        // Connect primary slot #1 synchronously to validate credentials & TOFU host key
+        val first = dialSingleSession(endpoint)
+        synchronized(lock) {
+            sessions[0] = first
+        }
+        onLog("$label 隧道 #1 握手成功 (${first.serverVersion})")
+        notifyPoolState()
+
+        // Connect remaining slots asynchronously
+        for (i in 1 until poolSize) {
+            scheduleReconnectSlot(i)
+        }
+        startHealthMonitor()
+    }
+
+    /**
+     * Starts all pool slots reconnecting asynchronously in the background without
+     * blocking startup. Used when the peer endpoint is healthy and this endpoint
+     * should recover independently.
+     */
+    fun connectAsync(endpoint: SshEndpoint, keepAliveIntervalSec: Int = 15) {
+        initPool(endpoint, keepAliveIntervalSec)
+        for (i in 0 until poolSize) {
+            scheduleReconnectSlot(i)
+        }
+        startHealthMonitor()
+    }
+
+    private fun initPool(endpoint: SshEndpoint, keepAliveIntervalSec: Int) {
         disconnect()
         closed.set(false)
-        activeProfile = profile
-        pinnedFingerprint = profile.expectedHostKeySha256.trim()
-        poolSize = profile.poolSize.coerceIn(1, 4)
+        activeEndpoint = endpoint
+        keepAliveSec = keepAliveIntervalSec.coerceAtLeast(5)
+        pinnedFingerprint = endpoint.expectedHostKeySha256.trim()
+        poolSize = endpoint.poolSize.coerceIn(1, 4)
 
         synchronized(lock) {
             sessions = arrayOfNulls(poolSize)
@@ -56,23 +93,9 @@ class SshSessionManager(
         }
         reconnectPool = Executors.newCachedThreadPool()
         monitorScheduler = Executors.newSingleThreadScheduledExecutor()
+    }
 
-        onLog("正在建立 $poolSize 条并行 SSH 隧道 ${profile.username}@${profile.host}:${profile.port} (支持断线自动重连)…")
-
-        // Connect primary slot #1 synchronously to validate credentials & TOFU host key
-        val first = dialSingleSession(profile)
-        synchronized(lock) {
-            sessions[0] = first
-        }
-        onLog("SSH 主隧道 #1 握手成功 (${first.serverVersion})")
-        notifyPoolState()
-
-        // Connect remaining slots asynchronously
-        for (i in 1 until poolSize) {
-            scheduleReconnectSlot(i)
-        }
-
-        // Periodic health monitor every 10s
+    private fun startHealthMonitor() {
         monitorScheduler?.scheduleWithFixedDelay({
             if (closed.get()) return@scheduleWithFixedDelay
             for (i in 0 until poolSize) {
@@ -85,7 +108,7 @@ class SshSessionManager(
                 if (sess == null) {
                     if (!isRec) scheduleReconnectSlot(i)
                 } else if (!sess.isConnected) {
-                    onLog("检测到 SSH 隧道 #${i + 1} 已断开，自动重连中…")
+                    onLog("检测到 $label 隧道 #${i + 1} 已断开，自动重连中…")
                     markDeadAndReconnect(i, sess)
                 }
             }
@@ -121,7 +144,7 @@ class SshSessionManager(
 
     fun openDirectTcpIp(targetHost: String, targetPort: Int, connectTimeoutMs: Int = 10_000): ChannelDirectTCPIP {
         if (closed.get()) {
-            throw IllegalStateException("SSH pool is closed")
+            throw IllegalStateException("$label 连接池已关闭")
         }
         val startIdx = (rrCounter.getAndIncrement() and 0x7FFFFFFF) % poolSize
         var lastErr: Exception? = null
@@ -147,7 +170,7 @@ class SshSessionManager(
                 }
             }
         }
-        throw lastErr ?: IllegalStateException("所有 SSH 隧道正在重连中")
+        throw lastErr ?: IllegalStateException("$label 所有隧道正在重连中")
     }
 
     fun disconnect() {
@@ -199,13 +222,13 @@ class SshSessionManager(
     }
 
     private fun launchReconnectWorker(idx: Int) {
-        val profile = activeProfile ?: return
+        val endpoint = activeEndpoint ?: return
         reconnectPool?.execute {
             var backoffMs = 2000L
             try {
                 while (!closed.get()) {
                     try {
-                        val newSess = dialSingleSession(profile)
+                        val newSess = dialSingleSession(endpoint)
                         if (closed.get()) {
                             runCatching { newSess.disconnect() }
                             return@execute
@@ -214,12 +237,12 @@ class SshSessionManager(
                             runCatching { sessions[idx]?.disconnect() }
                             sessions[idx] = newSess
                         }
-                        onLog("SSH 隧道 #${idx + 1} 已连接就绪")
+                        onLog("$label 隧道 #${idx + 1} 已连接就绪")
                         notifyPoolState()
                         return@execute
                     } catch (e: Exception) {
                         if (closed.get()) return@execute
-                        onLog("SSH 隧道 #${idx + 1} 重连失败 (${e.message ?: "网络异常"})，${backoffMs / 1000}s 后重试…")
+                        onLog("$label 隧道 #${idx + 1} 重连失败 (${e.message ?: "网络异常"})，${backoffMs / 1000}s 后重试…")
                         try {
                             Thread.sleep(backoffMs)
                         } catch (_: InterruptedException) {
@@ -238,38 +261,44 @@ class SshSessionManager(
         }
     }
 
-    private fun dialSingleSession(profile: SshProfile): Session {
+    private fun dialSingleSession(endpoint: SshEndpoint): Session {
         val jsch = JSch()
-        val expected = pinnedFingerprint
         jsch.hostKeyRepository = PinningHostKeyRepository(
-            expectedSha256 = expected,
+            getExpectedSha256 = { synchronized(fpLock) { pinnedFingerprint } },
             onLearned = { fp ->
-                pinnedFingerprint = fp
-                onLog("首次连接已自动锁定服务器指纹: $fp")
-                onHostFingerprintLearned(fp)
-            },
-            onVerified = { _ -> }
+                var learnedNow = false
+                synchronized(fpLock) {
+                    if (pinnedFingerprint.isBlank()) {
+                        pinnedFingerprint = fp
+                        learnedNow = true
+                    }
+                }
+                if (learnedNow) {
+                    onLog("$label 首次连接已自动锁定服务器指纹: $fp")
+                    onHostFingerprintLearned(fp)
+                }
+            }
         )
 
-        if (profile.authType == AuthType.PRIVATE_KEY) {
-            val keyBytes = profile.privateKeyPem.toByteArray(Charsets.UTF_8)
-            val passBytes = if (profile.keyPassphrase.isNotEmpty()) {
-                profile.keyPassphrase.toByteArray(Charsets.UTF_8)
+        if (endpoint.authType == AuthType.PRIVATE_KEY) {
+            val keyBytes = endpoint.privateKeyPem.toByteArray(Charsets.UTF_8)
+            val passBytes = if (endpoint.keyPassphrase.isNotEmpty()) {
+                endpoint.keyPassphrase.toByteArray(Charsets.UTF_8)
             } else {
                 null
             }
             jsch.addIdentity("ssh_vpn_identity", keyBytes, null, passBytes)
         }
 
-        val newSession = jsch.getSession(profile.username.trim(), profile.host.trim(), profile.port)
-        if (profile.authType == AuthType.PASSWORD) {
-            newSession.setPassword(profile.password.toByteArray(Charsets.UTF_8))
+        val newSession = jsch.getSession(endpoint.username.trim(), endpoint.host.trim(), endpoint.port)
+        if (endpoint.authType == AuthType.PASSWORD) {
+            newSession.setPassword(endpoint.password.toByteArray(Charsets.UTF_8))
         }
 
         val fastCiphers = "aes128-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes256-ctr"
         val config = Properties().apply {
             put("StrictHostKeyChecking", "yes")
-            put("PreferredAuthentications", when (profile.authType) {
+            put("PreferredAuthentications", when (endpoint.authType) {
                 AuthType.PRIVATE_KEY -> "publickey,keyboard-interactive,password"
                 AuthType.PASSWORD -> "password,keyboard-interactive,publickey"
             })
@@ -279,7 +308,7 @@ class SshSessionManager(
             put("compression.c2s", "none")
         }
         newSession.setConfig(config)
-        newSession.serverAliveInterval = profile.keepAliveIntervalSec * 1000
+        newSession.serverAliveInterval = keepAliveSec * 1000
         newSession.serverAliveCountMax = 3
         newSession.connect(12_000)
         return newSession
@@ -291,20 +320,19 @@ class SshSessionManager(
     }
 
     private class PinningHostKeyRepository(
-        private val expectedSha256: String,
-        private val onLearned: (String) -> Unit,
-        private val onVerified: (String) -> Unit
+        private val getExpectedSha256: () -> String,
+        private val onLearned: (String) -> Unit
     ) : HostKeyRepository {
 
         override fun check(host: String?, key: ByteArray?): Int {
             if (key == null) return HostKeyRepository.NOT_INCLUDED
             val actualFp = sha256Fingerprint(key)
-            if (expectedSha256.isBlank()) {
+            val expected = getExpectedSha256()
+            if (expected.isBlank()) {
                 onLearned(actualFp)
                 return HostKeyRepository.OK
             }
-            return if (actualFp.equals(expectedSha256, ignoreCase = false)) {
-                onVerified(actualFp)
+            return if (actualFp.equals(expected, ignoreCase = false)) {
                 HostKeyRepository.OK
             } else {
                 HostKeyRepository.CHANGED

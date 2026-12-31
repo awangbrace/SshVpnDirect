@@ -1,6 +1,7 @@
 package com.sshvpn.direct.routing
 
 import android.content.Context
+import com.sshvpn.direct.model.SshProfile
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.Collections
@@ -16,6 +17,12 @@ class ChinaIpRouter(context: Context) {
 
     private val starts: LongArray
     private val ends: LongArray
+
+    @Volatile
+    private var directRanges: List<Pair<Long, Long>> = emptyList()
+
+    @Volatile
+    private var directDomains: List<String> = emptyList()
 
     private val dnsExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "china-dns-router").apply { isDaemon = true }
@@ -71,7 +78,51 @@ class ChinaIpRouter(context: Context) {
         ends = LongArray(mergedEnds.size) { mergedEnds[it] }
     }
 
+    fun setDirectHosts(hosts: List<String>) {
+        val ranges = ArrayList<Pair<Long, Long>>()
+        val domains = ArrayList<String>()
+        for (raw in hosts) {
+            val line = raw.trim().lowercase().trimEnd('.')
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val cidr = SshProfile.parseIpv4CidrOrNull(line)
+            if (cidr != null) {
+                val ipLong = parseIpv4OrNull(cidr.first) ?: continue
+                val prefix = cidr.second
+                val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+                val start = ipLong and mask
+                val end = start or (mask.inv() and 0xFFFFFFFFL)
+                ranges.add(start to end)
+            } else {
+                domains.add(line)
+            }
+        }
+        directRanges = ranges
+        directDomains = domains
+        domainCache.clear()
+    }
+
+    fun isDirectHost(host: String): Boolean {
+        val normalized = host.trim().lowercase().trimEnd('.')
+        if (normalized.isEmpty()) return false
+        val ipv4 = parseIpv4OrNull(normalized)
+        if (ipv4 != null) {
+            for ((s, e) in directRanges) {
+                if (ipv4 in s..e) return true
+            }
+            return false
+        }
+        for (d in directDomains) {
+            if (normalized == d || normalized.endsWith(".$d")) return true
+        }
+        return false
+    }
+
     fun resolveRoute(targetHost: String, bypassChina: Boolean, bypassLan: Boolean): RouteDecision {
+        // Explicit directHosts always bypass main SSH (work targets are checked earlier in EmbeddedSocks5Server)
+        if (isDirectHost(targetHost)) {
+            return RouteDecision.Direct(targetHost)
+        }
+
         if (!bypassChina && !bypassLan) {
             return RouteDecision.Proxy(targetHost)
         }

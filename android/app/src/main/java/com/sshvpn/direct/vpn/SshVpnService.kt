@@ -18,27 +18,34 @@ import com.sshvpn.direct.R
 import com.sshvpn.direct.model.PerAppMode
 import com.sshvpn.direct.proxy.EmbeddedSocks5Server
 import com.sshvpn.direct.routing.ChinaIpRouter
+import com.sshvpn.direct.ssh.MultiSshRouter
 import com.sshvpn.direct.ssh.SshSessionManager
 import com.sshvpn.direct.storage.SecureProfileStore
 import com.sshvpn.direct.ui.MainActivity
 import hev.htproxy.TProxyService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class SshVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connGen = AtomicLong(0L)
     private var startJob: Job? = null
     private var monitorJob: Job? = null
 
-    private var sshManager: SshSessionManager? = null
+    private var sshRouter: MultiSshRouter? = null
     private var chinaIpRouter: ChinaIpRouter? = null
     private var socks5Server: EmbeddedSocks5Server? = null
     private var tunInterface: ParcelFileDescriptor? = null
@@ -75,9 +82,11 @@ class SshVpnService : VpnService() {
 
     private fun startVpnPipeline() {
         startJob?.cancel()
+        val gen = connGen.incrementAndGet()
         startJob = serviceScope.launch {
             try {
                 stopVpnResources()
+                if (connGen.get() != gen) return@launch
                 VpnStateBus.updateStatus(VpnStatus.CONNECTING, "正在建立 SSH 隧道…")
 
                 val store = SecureProfileStore(applicationContext)
@@ -87,37 +96,171 @@ class SshVpnService : VpnService() {
                     throw IllegalArgumentException(validationError)
                 }
 
-                val modeLabel = if (profile.bypassChina) "国内直连" else "全局代理"
+                val mainEnabled = profile.isMainEnabled()
+                val workEnabled = profile.isWorkEnabled()
+                val modeLabel = buildString {
+                    append(if (profile.bypassChina) "国内直连" else "全局代理")
+                    if (workEnabled && profile.workRoutes.isNotEmpty()) {
+                        append(" · 工作网 ${profile.workRoutes.size} 段")
+                    }
+                }
+                val endpointLabel = if (!mainEnabled && workEnabled) {
+                    "${profile.work.host.trim()}:${profile.work.port}"
+                } else {
+                    "${profile.host.trim()}:${profile.port}"
+                }
 
-                // Step 1: Connect SSH multi-connection pool
-                val ssh = SshSessionManager(
-                    onLog = { VpnStateBus.appendLog(it) },
-                    onHostFingerprintLearned = { fp ->
-                        store.saveHostFingerprint(fp)
-                        VpnStateBus.setLearnedFingerprint(fp)
-                    },
-                    onPoolStateChanged = { alive, total ->
-                        VpnStateBus.updatePool(alive, total)
-                        if (TProxyService.TProxyIsRunning()) {
-                            if (alive == 0) {
-                                val text = "断线自动重连中 (0/$total 隧道)…"
-                                VpnStateBus.updateStatus(VpnStatus.CONNECTING, text)
-                                updateNotification(text)
-                            } else {
-                                val text = "已连接 ($modeLabel · $alive/$total 隧道): ${profile.host}:${profile.port}"
-                                VpnStateBus.updateStatus(VpnStatus.CONNECTED, text)
-                                updateNotification(text)
-                            }
+                val stateLock = Any()
+                val pipelineReady = AtomicBoolean(false)
+                var defPool: SshSessionManager? = null
+                var workPool: SshSessionManager? = null
+
+                fun updatePoolStatus() {
+                    if (!pipelineReady.get() || connGen.get() != gen) return
+                    val router = synchronized(stateLock) { sshRouter } ?: return
+                    val (alive, total) = router.aliveCount()
+                    val summary = router.statusSummary()
+                    VpnStateBus.updatePool(alive, total)
+                    if (TProxyService.TProxyIsRunning()) {
+                        if (alive == 0) {
+                            val text = "断线自动重连中 ($summary)…"
+                            VpnStateBus.updateStatus(VpnStatus.CONNECTING, text)
+                            updateNotification(text)
+                        } else {
+                            val text = "已连接 ($modeLabel | $summary): $endpointLabel"
+                            VpnStateBus.updateStatus(VpnStatus.CONNECTED, text)
+                            updateNotification(text)
                         }
                     }
-                )
-                sshManager = ssh
-                ssh.connect(profile)
+                }
 
-                // Step 2: Load China IP routing table
-                val router = if (profile.bypassChina || profile.bypassLan) {
+                // Step 1: Connect Main SSH & Work SSH independently in parallel so a failure in one
+                // never blocks or tears down the other.
+                val mainDeferred: Deferred<Result<SshSessionManager>>? = if (mainEnabled) {
+                    async(Dispatchers.IO) {
+                        val mgr = SshSessionManager(
+                            label = "主 SSH",
+                            onLog = { VpnStateBus.appendLog(it) },
+                            onHostFingerprintLearned = { fp ->
+                                store.saveHostFingerprint(fp)
+                                VpnStateBus.setLearnedFingerprint(fp)
+                            },
+                            onPoolStateChanged = { _, _ -> updatePoolStatus() }
+                        )
+                        try {
+                            mgr.connect(profile.mainEndpoint(), profile.keepAliveIntervalSec)
+                            Result.success(mgr)
+                        } catch (e: Exception) {
+                            runCatching { mgr.disconnect() }
+                            Result.failure(e)
+                        }
+                    }
+                } else null
+
+                val workDeferred: Deferred<Result<SshSessionManager>>? = if (workEnabled) {
+                    async(Dispatchers.IO) {
+                        val mgr = SshSessionManager(
+                            label = "工作网 SSH",
+                            onLog = { VpnStateBus.appendLog(it) },
+                            onHostFingerprintLearned = { fp ->
+                                store.saveWorkHostFingerprint(fp)
+                                VpnStateBus.setLearnedWorkFingerprint(fp)
+                            },
+                            onPoolStateChanged = { alive, total ->
+                                VpnStateBus.appendLog("工作网 SSH 隧道状态: $alive/$total 在线")
+                                updatePoolStatus()
+                            }
+                        )
+                        try {
+                            mgr.connect(profile.work, profile.keepAliveIntervalSec)
+                            Result.success(mgr)
+                        } catch (e: Exception) {
+                            runCatching { mgr.disconnect() }
+                            Result.failure(e)
+                        }
+                    }
+                } else null
+
+                val mainRes = mainDeferred?.await()
+                val workRes = workDeferred?.await()
+
+                defPool = mainRes?.getOrNull()
+                workPool = workRes?.getOrNull()
+
+                if (connGen.get() != gen) {
+                    runCatching { defPool?.disconnect() }
+                    runCatching { workPool?.disconnect() }
+                    return@launch
+                }
+
+                if (defPool == null && workPool == null) {
+                    val mainErr = mainRes?.exceptionOrNull()?.message
+                    val workErr = workRes?.exceptionOrNull()?.message
+                    val msg = when {
+                        mainEnabled && workEnabled -> "主 SSH 与工作网 SSH 均连接失败 | 主: $mainErr | 工作网: $workErr"
+                        mainErr != null -> mainErr
+                        workErr != null -> "工作网 SSH 连接失败: $workErr"
+                        else -> "SSH 连接失败"
+                    }
+                    throw IllegalStateException(msg)
+                }
+
+                // If one endpoint failed while the other succeeded, keep the healthy one running
+                // and retry the failed endpoint asynchronously in the background.
+                if (mainEnabled && defPool == null) {
+                    val errMsg = mainRes?.exceptionOrNull()?.message ?: "连接失败"
+                    VpnStateBus.appendLog("警告: 主 SSH 首次连接失败 ($errMsg)，已先保持工作网 SSH 正常可用，并在后台自动重连主 SSH…")
+                    defPool = SshSessionManager(
+                        label = "主 SSH",
+                        onLog = { VpnStateBus.appendLog(it) },
+                        onHostFingerprintLearned = { fp ->
+                            store.saveHostFingerprint(fp)
+                            VpnStateBus.setLearnedFingerprint(fp)
+                        },
+                        onPoolStateChanged = { _, _ -> updatePoolStatus() }
+                    ).also { it.connectAsync(profile.mainEndpoint(), profile.keepAliveIntervalSec) }
+                }
+                if (workEnabled && workPool == null) {
+                    val errMsg = workRes?.exceptionOrNull()?.message ?: "连接失败"
+                    VpnStateBus.appendLog("警告: 工作网 SSH 首次连接失败 ($errMsg)，已先保持主 SSH 正常可用，并在后台自动重连工作网 SSH…")
+                    workPool = SshSessionManager(
+                        label = "工作网 SSH",
+                        onLog = { VpnStateBus.appendLog(it) },
+                        onHostFingerprintLearned = { fp ->
+                            store.saveWorkHostFingerprint(fp)
+                            VpnStateBus.setLearnedWorkFingerprint(fp)
+                        },
+                        onPoolStateChanged = { alive, total ->
+                            VpnStateBus.appendLog("工作网 SSH 隧道状态: $alive/$total 在线")
+                            updatePoolStatus()
+                        }
+                    ).also { it.connectAsync(profile.work, profile.keepAliveIntervalSec) }
+                }
+
+                val multi = MultiSshRouter(
+                    defaultPool = defPool,
+                    workPool = workPool,
+                    rawWorkRoutes = if (workEnabled) profile.workRoutes else emptyList(),
+                    rawWorkDomains = if (workEnabled) profile.workDomains else emptyList()
+                )
+                synchronized(stateLock) {
+                    sshRouter = multi
+                }
+                if (multi.workCidrStrings().isNotEmpty()) {
+                    VpnStateBus.appendLog("工作网分流已生效: 网段 ${multi.workCidrStrings().joinToString(", ")}")
+                }
+                if (multi.workDomainList().isNotEmpty()) {
+                    VpnStateBus.appendLog("工作网分流已生效: 域名 ${multi.workDomainList().joinToString(", ")}")
+                }
+
+                // Step 2: Load China IP routing table + directHosts exceptions
+                val router = if (profile.bypassChina || profile.bypassLan || profile.directHosts.isNotEmpty()) {
                     ChinaIpRouter(applicationContext).also { r ->
+                        r.setDirectHosts(profile.directHosts)
                         chinaIpRouter = r
+                        if (profile.directHosts.isNotEmpty()) {
+                            VpnStateBus.appendLog("直连例外: ${profile.directHosts.joinToString(", ")}")
+                        }
                         if (profile.bypassChina) {
                             VpnStateBus.appendLog("分流模式: 绕过中国大陆 IP (${r.intervalCount} 条合并网段 + 常见海外强制代理)")
                         } else {
@@ -131,7 +274,7 @@ class SshVpnService : VpnService() {
 
                 // Step 3: Start local authenticated SOCKS5 bridge
                 val socks = EmbeddedSocks5Server(
-                    sshManager = ssh,
+                    sshRouter = multi,
                     chinaIpRouter = router,
                     bypassChina = profile.bypassChina,
                     bypassLan = profile.bypassLan,
@@ -140,11 +283,12 @@ class SshVpnService : VpnService() {
                 socks5Server = socks
                 val socksPort = socks.start()
 
-                // Step 4: Build Android TUN interface
+                // Step 4: Build Android TUN interface (IPv4 + 5G IPv6 capture)
                 val builder = Builder()
                     .setSession("SSH Direct VPN")
                     .setMtu(TUN_MTU)
                     .addAddress(TUN_IPV4, 30)
+                    .addAddress("fc00::1", 128)
                     .addDnsServer(MAPDNS_IPV4)
 
                 when (profile.perAppMode) {
@@ -177,9 +321,15 @@ class SshVpnService : VpnService() {
 
                 if (profile.bypassLan) {
                     addPublicOnlyRoutes(builder)
+                    // Ensure configured private work-network CIDRs are still routed into TUN
+                    for ((ip, prefix) in multi.workRoutePairs()) {
+                        runCatching { builder.addRoute(ip, prefix) }
+                    }
                 } else {
                     builder.addRoute("0.0.0.0", 0)
                 }
+                // Capture IPv6 so 5G carrier IPv6 does not bypass VPN
+                runCatching { builder.addRoute("::", 0) }
 
                 val tunFd = builder.establish()
                     ?: throw IllegalStateException("无法创建 TUN 接口，请确认已授予 VPN 权限")
@@ -205,15 +355,15 @@ class SshVpnService : VpnService() {
 
                 registerNetworkCallback()
 
-                val (alive, total) = ssh.aliveCount()
-                VpnStateBus.updatePool(alive, total)
-                val summary = "已连接 ($modeLabel · $alive/$total 隧道): ${profile.host}:${profile.port}"
-                VpnStateBus.updateStatus(VpnStatus.CONNECTED, summary)
-                VpnStateBus.appendLog("VPN 隧道已就绪 (多连接池 + 断线自动重连已启用)")
-                updateNotification(summary)
+                pipelineReady.set(true)
+                updatePoolStatus()
+                VpnStateBus.appendLog("VPN 隧道已就绪 (双出口独立重连 + 5G IPv6 捕获已启用)")
 
                 startMonitorLoop()
+            } catch (_: CancellationException) {
+                // Cancelled by disconnect or reconnect
             } catch (e: Exception) {
+                if (connGen.get() != gen) return@launch
                 val msg = "连接失败: ${e.message ?: e.javaClass.simpleName}"
                 VpnStateBus.appendLog(msg)
                 stopVpnResources()
@@ -227,7 +377,7 @@ class SshVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                sshManager?.triggerNetworkRefresh()
+                sshRouter?.triggerNetworkRefresh()
             }
         }
         val req = NetworkRequest.Builder()
@@ -245,7 +395,7 @@ class SshVpnService : VpnService() {
         monitorJob = serviceScope.launch {
             while (isActive) {
                 delay(1500)
-                if (!TProxyService.TProxyIsRunning() || sshManager?.isRunning() != true) {
+                if (!TProxyService.TProxyIsRunning() || sshRouter?.isRunning() != true) {
                     VpnStateBus.appendLog("VPN 引擎已停止")
                     stopVpnInternal("VPN 已断开")
                     stopSelf()
@@ -260,6 +410,7 @@ class SshVpnService : VpnService() {
     }
 
     private fun stopVpnInternal(reason: String) {
+        connGen.incrementAndGet()
         startJob?.cancel()
         monitorJob?.cancel()
         stopVpnResources()
@@ -295,8 +446,8 @@ class SshVpnService : VpnService() {
         runCatching { chinaIpRouter?.shutdown() }
         chinaIpRouter = null
 
-        runCatching { sshManager?.disconnect() }
-        sshManager = null
+        runCatching { sshRouter?.disconnect() }
+        sshRouter = null
 
         runCatching { tunnelConfigFile?.delete() }
         tunnelConfigFile = null
@@ -307,6 +458,7 @@ class SshVpnService : VpnService() {
         tunnel:
           mtu: $TUN_MTU
           ipv4: $TUN_IPV4
+          ipv6: 'fc00::1'
 
         socks5:
           port: $socksPort

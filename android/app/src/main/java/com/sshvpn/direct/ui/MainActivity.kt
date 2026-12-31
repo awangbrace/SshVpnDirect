@@ -19,6 +19,7 @@ import com.sshvpn.direct.R
 import com.sshvpn.direct.databinding.ActivityMainBinding
 import com.sshvpn.direct.model.AuthType
 import com.sshvpn.direct.model.PerAppMode
+import com.sshvpn.direct.model.SshEndpoint
 import com.sshvpn.direct.model.SshProfile
 import com.sshvpn.direct.storage.SecureProfileStore
 import com.sshvpn.direct.vpn.SshVpnService
@@ -49,7 +50,6 @@ class MainActivity : AppCompatActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        // Proceed with VPN start regardless; notification is advisory on Android 13+
         prepareAndStartVpn()
     }
 
@@ -60,6 +60,13 @@ class MainActivity : AppCompatActivity() {
             val list = result.data?.getStringArrayListExtra(AppPickerActivity.EXTRA_SELECTED_PACKAGES)
             selectedPackages = list?.toSet() ?: emptySet()
             updateSelectAppsButton()
+            val updated = readProfileFromUi()
+            profileStore.save(updated)
+            val status = VpnStateBus.state.value.status
+            if (status == VpnStatus.CONNECTED || status == VpnStatus.CONNECTING) {
+                Toast.makeText(this, "已保存分应用列表，正在重连使其生效…", Toast.LENGTH_SHORT).show()
+                launchVpnService()
+            }
         }
     }
 
@@ -72,10 +79,27 @@ class MainActivity : AppCompatActivity() {
             }.onSuccess { keyText ->
                 if (!keyText.isNullOrBlank()) {
                     binding.etPrivateKey.setText(keyText.trim())
-                    Toast.makeText(this, "已导入私钥", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "已导入主 SSH 私钥", Toast.LENGTH_SHORT).show()
                 }
             }.onFailure {
                 Toast.makeText(this, "读取私钥文件失败: ${it.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val importWorkKeyLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.onSuccess { keyText ->
+                if (!keyText.isNullOrBlank()) {
+                    binding.etWorkPrivateKey.setText(keyText.trim())
+                    Toast.makeText(this, "已导入工作网 SSH 私钥", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure {
+                Toast.makeText(this, "读取工作网私钥文件失败: ${it.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -99,6 +123,13 @@ class MainActivity : AppCompatActivity() {
             binding.layoutPassword.visibility = if (useKey) View.GONE else View.VISIBLE
         }
 
+        binding.toggleWorkAuthType.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val useKey = checkedId == R.id.btnWorkAuthKey
+            binding.layoutWorkPrivateKey.visibility = if (useKey) View.VISIBLE else View.GONE
+            binding.layoutWorkPassword.visibility = if (useKey) View.GONE else View.VISIBLE
+        }
+
         binding.togglePerAppMode.addOnButtonCheckedListener { _, _, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             updateSelectAppsButton()
@@ -115,6 +146,10 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnImportKey.setOnClickListener {
             importKeyLauncher.launch(arrayOf("*/*"))
+        }
+
+        binding.btnImportWorkKey.setOnClickListener {
+            importWorkKeyLauncher.launch(arrayOf("*/*"))
         }
 
         binding.btnSaveProfile.setOnClickListener {
@@ -198,6 +233,11 @@ class MainActivity : AppCompatActivity() {
                     ) {
                         binding.etHostKeyFingerprint.setText(uiState.learnedHostFingerprint)
                     }
+                    if (!uiState.learnedWorkHostFingerprint.isNullOrBlank() &&
+                        binding.etWorkHostKeyFingerprint.text.isNullOrBlank()
+                    ) {
+                        binding.etWorkHostKeyFingerprint.setText(uiState.learnedWorkHostFingerprint)
+                    }
 
                     if (uiState.logs.isNotEmpty()) {
                         binding.tvLogs.text = uiState.logs.joinToString("\n")
@@ -218,6 +258,7 @@ class MainActivity : AppCompatActivity() {
         binding.etPoolSize.setText(profile.poolSize.toString())
         binding.switchBypassChina.isChecked = profile.bypassChina
         binding.switchBypassLan.isChecked = profile.bypassLan
+        binding.etDirectHosts.setText(profile.directHosts.joinToString("\n"))
         selectedPackages = profile.selectedPackages
         binding.togglePerAppMode.check(
             when (profile.perAppMode) {
@@ -232,6 +273,24 @@ class MainActivity : AppCompatActivity() {
         binding.toggleAuthType.check(if (useKey) R.id.btnAuthKey else R.id.btnAuthPassword)
         binding.layoutPrivateKey.visibility = if (useKey) View.VISIBLE else View.GONE
         binding.layoutPassword.visibility = if (useKey) View.GONE else View.VISIBLE
+
+        // Work SSH fields
+        val w = profile.work
+        binding.etWorkHost.setText(w.host)
+        binding.etWorkPort.setText(w.port.toString())
+        binding.etWorkUsername.setText(w.username)
+        binding.etWorkPassword.setText(w.password)
+        binding.etWorkPrivateKey.setText(w.privateKeyPem)
+        binding.etWorkPassphrase.setText(w.keyPassphrase)
+        binding.etWorkHostKeyFingerprint.setText(w.expectedHostKeySha256)
+        binding.etWorkPoolSize.setText(w.poolSize.toString())
+        binding.etWorkRoutes.setText(profile.workRoutes.joinToString("\n"))
+        binding.etWorkDomains.setText(profile.workDomains.joinToString("\n"))
+
+        val workUseKey = w.authType == AuthType.PRIVATE_KEY
+        binding.toggleWorkAuthType.check(if (workUseKey) R.id.btnWorkAuthKey else R.id.btnWorkAuthPassword)
+        binding.layoutWorkPrivateKey.visibility = if (workUseKey) View.VISIBLE else View.GONE
+        binding.layoutWorkPassword.visibility = if (workUseKey) View.GONE else View.VISIBLE
     }
 
     private fun readProfileFromUi(): SshProfile {
@@ -241,6 +300,23 @@ class MainActivity : AppCompatActivity() {
         } else {
             AuthType.PASSWORD
         }
+        val workPort = binding.etWorkPort.text?.toString()?.trim()?.toIntOrNull() ?: 22
+        val workAuthType = if (binding.toggleWorkAuthType.checkedButtonId == R.id.btnWorkAuthKey) {
+            AuthType.PRIVATE_KEY
+        } else {
+            AuthType.PASSWORD
+        }
+        val workEndpoint = SshEndpoint(
+            host = binding.etWorkHost.text?.toString().orEmpty().trim(),
+            port = workPort,
+            username = binding.etWorkUsername.text?.toString().orEmpty().trim(),
+            authType = workAuthType,
+            password = binding.etWorkPassword.text?.toString().orEmpty(),
+            privateKeyPem = binding.etWorkPrivateKey.text?.toString().orEmpty().trim(),
+            keyPassphrase = binding.etWorkPassphrase.text?.toString().orEmpty(),
+            expectedHostKeySha256 = binding.etWorkHostKeyFingerprint.text?.toString().orEmpty().trim(),
+            poolSize = (binding.etWorkPoolSize.text?.toString()?.trim()?.toIntOrNull() ?: 2).coerceIn(1, 4)
+        )
         return SshProfile(
             host = binding.etHost.text?.toString().orEmpty().trim(),
             port = port,
@@ -251,12 +327,19 @@ class MainActivity : AppCompatActivity() {
             keyPassphrase = binding.etPassphrase.text?.toString().orEmpty(),
             expectedHostKeySha256 = binding.etHostKeyFingerprint.text?.toString().orEmpty().trim(),
             bypassChina = binding.switchBypassChina.isChecked,
-            poolSize = (binding.etPoolSize.text?.toString()?.trim()?.toIntOrNull() ?: 3).coerceIn(1, 4),
             bypassLan = binding.switchBypassLan.isChecked,
+            directHosts = splitLines(binding.etDirectHosts.text?.toString().orEmpty()),
+            poolSize = (binding.etPoolSize.text?.toString()?.trim()?.toIntOrNull() ?: 3).coerceIn(1, 4),
             perAppMode = currentPerAppMode(),
-            selectedPackages = selectedPackages
+            selectedPackages = selectedPackages,
+            work = workEndpoint,
+            workRoutes = splitLines(binding.etWorkRoutes.text?.toString().orEmpty()),
+            workDomains = splitLines(binding.etWorkDomains.text?.toString().orEmpty())
         )
     }
+
+    private fun splitLines(raw: String): List<String> =
+        raw.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
 
     private fun currentPerAppMode(): PerAppMode = when (binding.togglePerAppMode.checkedButtonId) {
         R.id.btnPerAppBypass -> PerAppMode.BYPASS

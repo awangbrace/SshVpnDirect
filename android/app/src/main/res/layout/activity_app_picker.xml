@@ -4,6 +4,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/surface_bg"
+    android:fitsSystemWindows="true"
     android:orientation="vertical">
 
     <com.google.android.material.appbar.MaterialToolbar
@@ -46,7 +47,8 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:checked="false"
-                android:text="显示系统应用" />
+                android:text="显示系统应用"
+                android:textColor="#1E293B" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnClearAll"
@@ -69,6 +71,7 @@
         android:layout_height="52dp"
         android:layout_margin="12dp"
         android:text="确定"
+        android:textColor="@android:color/white"
         android:textSize="16sp"
         app:cornerRadius="10dp" />
 </LinearLayout>

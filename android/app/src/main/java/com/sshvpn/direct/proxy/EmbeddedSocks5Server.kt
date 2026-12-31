@@ -3,7 +3,7 @@ package com.sshvpn.direct.proxy
 import com.jcraft.jsch.ChannelDirectTCPIP
 import com.sshvpn.direct.routing.ChinaIpRouter
 import com.sshvpn.direct.routing.RouteDecision
-import com.sshvpn.direct.ssh.SshSessionManager
+import com.sshvpn.direct.ssh.MultiSshRouter
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
@@ -20,12 +20,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * In-process RFC 1928 + RFC 1929 SOCKS5 server bridging hev-socks5-tunnel to either:
- *  - Direct physical network Socket (when target resolves to a China IP / LAN and bypass is enabled)
- *  - SSH direct-tcpip channel (for all non-China / overseas traffic, with remote DNS resolution)
+ * In-process RFC 1928 + RFC 1929 SOCKS5 server bridging hev-socks5-tunnel to:
+ *  1. Work SSH pool (highest priority when target matches workRoutes/workDomains)
+ *  2. Direct physical network Socket (explicit directHosts, China IP, or LAN when bypass enabled)
+ *  3. Default main SSH pool (for all remaining overseas traffic)
  */
 class EmbeddedSocks5Server(
-    private val sshManager: SshSessionManager,
+    private val sshRouter: MultiSshRouter,
     private val chinaIpRouter: ChinaIpRouter?,
     private val bypassChina: Boolean,
     private val bypassLan: Boolean,
@@ -166,9 +167,14 @@ class EmbeddedSocks5Server(
                 }
                 val targetPort = rawIn.readUnsignedShort()
 
-                // 4. Decide route: Direct (China IP / LAN) vs Proxy (SSH direct-tcpip)
-                val decision = chinaIpRouter?.resolveRoute(targetHost, bypassChina, bypassLan)
-                    ?: RouteDecision.Proxy(targetHost)
+                // 4. Route decision: work endpoint > direct (directHosts / China IP / LAN) > main SSH
+                val isWork = sshRouter.isWorkTarget(targetHost)
+                val decision = if (isWork) {
+                    RouteDecision.Proxy(targetHost)
+                } else {
+                    chinaIpRouter?.resolveRoute(targetHost, bypassChina, bypassLan)
+                        ?: RouteDecision.Proxy(targetHost)
+                }
 
                 val remoteIn: InputStream
                 val remoteOut: OutputStream
@@ -190,7 +196,7 @@ class EmbeddedSocks5Server(
                     }
                     is RouteDecision.Proxy -> {
                         val ch = try {
-                            sshManager.openDirectTcpIp(decision.targetHost, targetPort)
+                            sshRouter.openDirectTcpIp(decision.targetHost, targetPort)
                         } catch (_: Exception) {
                             sendReply(rawOut, 0x05)
                             return

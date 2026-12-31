@@ -22,6 +22,7 @@ data class VpnUiState(
     val poolAlive: Int = 0,
     val poolTotal: Int = 0,
     val learnedHostFingerprint: String? = null,
+    val learnedWorkHostFingerprint: String? = null,
     val logs: List<String> = emptyList()
 )
 
@@ -47,10 +48,14 @@ object VpnStateBus {
         _state.value = _state.value.copy(learnedHostFingerprint = fp)
     }
 
+    fun setLearnedWorkFingerprint(fp: String) {
+        _state.value = _state.value.copy(learnedWorkHostFingerprint = fp)
+    }
+
     @Synchronized
     fun appendLog(message: String) {
         val line = "[${timeFmt.format(Date())}] $message"
-        val updated = (_state.value.logs + line).takeLast(60)
+        val updated = (_state.value.logs + line).takeLast(80)
         _state.value = _state.value.copy(logs = updated)
     }
 }

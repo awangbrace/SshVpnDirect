@@ -49,8 +49,8 @@ android {
         applicationId = "com.sshvpn.direct"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.5.0"
+        versionCode = 6
+        versionName = "1.5.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
